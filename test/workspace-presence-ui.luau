@@ -60,8 +60,8 @@ test("presence exposes destinations and distinct tabs without counting splits tw
 end)
 
 test("the list groups observed workspaces without calling the rest closed", function()
-	local _, text = inspect(state())
-	assert(string.find(text, "Open in Tern", 1, true) and string.find(text, "Other workspaces", 1, true), "The presence groups must be visible")
+	local rows, text = inspect(state())
+	assert(rows.zulu and rows.alpha and string.find(text, "Other workspaces", 1, true))
 	assert(not string.find(string.lower(text), "closed", 1, true), "Incomplete coverage cannot label workspaces closed")
 end)
 
@@ -99,10 +99,46 @@ test("workspace names reach layout intact instead of being cut at a fixed length
 	assert(table.concat(names) == name, "The renderer truncated the name before the layout could use available width")
 end)
 
-test("unknown presence is visible without relying on a hover tooltip", function()
+test("unobserved rows offer a real destination, not a question mark", function()
 	local _, _, actions = inspect(state())
-	local unknown = actions["presence=alpha"]
-	assert(unknown and unknown.p.text == "?", "Incomplete visibility needs a visible unknown affordance, not an absent icon")
+	assert(actions["open=alpha"] and not actions["presence=alpha"], "An unseen workspace should open the session picker")
+	assert(actions["presence=zulu"].p.text == "Go to", "An observed workspace should offer its existing tabs")
+end)
+
+test("activity groups sort before paging and retain truthful filtered counts", function()
+	local s = state()
+	local now = os.time()
+	local function add(name, pane, status, seconds, created)
+		table.insert(s.workspaces, { name = name, path = "/work/" .. name, createdAt = created })
+		table.insert(s.presence.panes, {
+			pane = pane, tab = 10, kind = "agent", cwd = "/work/" .. name,
+			agent = { state = status, name = "OMP", at = if seconds then now - seconds else nil },
+		})
+	end
+	add("api", 111, "done", 122, "2026-03-01T10:00:00Z")
+	add("web", 112, "waiting_input", 12, "2026-01-01T10:00:00Z")
+	s.workspaces[1].createdAt = "2026-02-01T10:00:00Z"
+	add("ops", 113, "working", 241)
+	add("app", 114, "working")
+	assert(table.concat(View.order(s), ",") == "web,api,ops,app,zulu,alpha")
+	local _, text = inspect(s)
+	for _, part in { "Needs attention · 2", "Working · 2", "OMP · Waiting for input", "OMP · Finished", "2m ago", "4m ago" } do
+		assert(string.find(text, part, 1, true), part)
+	end
+	assert(not string.find(text, "0s ago", 1, true), "Do not date a preexisting snapshot")
+	Store.dispatch(s, nil, "ws.sort", nil)
+	local _, _, choices = inspect(s)
+	assert(choices["ws.sort=name"] and choices["ws.sort=created"] and choices["ws.sort=activity"])
+	Store.dispatch(s, nil, "ws.sort", "name")
+	assert(table.concat(View.order(s), ",") == "alpha,api,app,ops,web,zulu")
+	Store.dispatch(s, nil, "ws.sort", "created")
+	assert(table.concat(View.order(s), ",") == "api,alpha,web,app,ops,zulu")
+	local _, flat = inspect(s)
+	assert(not string.find(flat, "Needs attention ·", 1, true) and string.find(flat, "OMP · Finished", 1, true))
+	Store.dispatch(s, nil, "ws.sort", "activity")
+	s.filter = "web"
+	local _, filtered = inspect(s)
+	assert(string.find(filtered, "Needs attention · 1", 1, true) and not string.find(filtered, "Working ·", 1, true))
 end)
 
 process.exit(if failed == 0 then 0 else 1)

@@ -406,6 +406,11 @@ function Shim.window_cx()
 	cx.layout = {
 		close = function(_, pane)
 			canvases[pane] = nil
+			local entry = cx.native_panes[pane]
+			if entry then
+				cx.native_panes[pane] = nil
+				table.remove(Shim.panes, table.find(Shim.panes, entry.info))
+			end
 			table.insert(cx.record.closed, pane)
 		end,
 		focus = function() end,

@@ -41,12 +41,25 @@ local function test(name, fn)
 	if ok then print("PASS " .. name) else failures += 1 print("FAIL " .. name .. ": " .. tostring(why)) end
 end
 
+local function preview()
+	return Shim.widgets.dev.render(nil).card
+end
+
+local function press(cx, row, action)
+	for _, button in row.actions do
+		if button.id == action then
+			local event = { widget = "dev", row = row.id, act = action }
+			assert(Shim.handlers.widget_action[1](event, cx), "Unhandled hover action: " .. action)
+			return
+		end
+	end
+	error("Missing hover action: " .. action)
+end
+
 test("a reloaded widget VM prepares its preview without window_start", function()
 	Shim.cx = world()
 	Shim.settle()
-	local title = Shim.widgets.dev.render(nil).title
-	assert(string.find(title, closed.name, 1, true) and string.find(title, beta.path, 1, true),
-		"A reloaded widget VM must load its preview without waiting for a new window_start event")
+	assert(#preview() == 5, "A reloaded VM must show all four workspaces without a new window_start event")
 end)
 
 test("hover previews all roots from cache with observed workspaces first", function()
@@ -63,25 +76,81 @@ test("hover previews all roots from cache with observed workspaces first", funct
 	Dev.roots = function() error("Rendering a cached preview must not read roots") end
 	Dev.workspaces = function() error("Rendering a cached preview must not read workspaces") end
 	local ok, why = pcall(function()
-		local title = Shim.widgets.dev.render(nil).title
-		local first = string.find(title, alpha.path, 1, true)
-		local second = string.find(title, beta.path, 1, true)
-		local unopened = string.find(title, closed.name, 1, true)
-		local child = string.find(title, nested.name, 1, true)
-		assert(first and second and unopened and child,
-			"The cached hover preview must include unopened workspaces and distinguish equal names across roots")
-		assert(first < unopened and second < unopened and first < child and second < child,
-			"Observed workspaces must precede unobserved workspaces in the hover preview")
+		local card = preview()
+		assert(card[1].text == "Current" and card[2].text == "1 tab", "Focused and observed workspaces must lead")
+		assert(card[1].label ~= card[2].label and string.find(card[2].label, "widget-extra", 1, true),
+			"Identical names on different roots must be distinguishable")
+		assert(card[3].text == nested.name and card[4].text == closed.name, "Unobserved workspaces must remain available")
 		assert(#cx.record.picks == 0, "Loading the hover preview must not open a picker")
 		state.panes[1].cwd = closed.path
 		for _, handler in Shim.handlers.cwd do handler({}, cx) end
 		Shim.settle()
-		title = Shim.widgets.dev.render(nil).title
-		assert(string.find(title, closed.name, 1, true) < string.find(title, alpha.path, 1, true),
-			"The hover preview did not update its observed order after a native CWD change")
+		assert(preview()[1].label == closed.name, "A CWD change should promote the new current workspace")
 	end)
 	Dev.roots, Dev.workspaces = roots, workspaces
 	assert(ok, why)
+end)
+
+test("hover actions target the displayed workspace even across roots and reordering", function()
+	local cx, state = world()
+	menu(cx)
+	local card = preview()
+	press(cx, card[4], "open")
+	assert(cx.record.picks[2].placeholder == "Open not-observed in…", "Open must offer a destination session")
+	press(cx, card[2], "go")
+	assert(state.current == 2 and state.focused == 200, "Go to must focus the observed workspace on the other root")
+	local start, input = Dev.start, nil
+	Dev.start = function(i, done)
+		input = i
+		done({ ok = true, value = { reused = true } }, cx)
+	end
+	press(cx, card[2], "omp")
+	assert(input.root == "/widget-extra" and input.ws == "alpha", "OMP must not use the default root for a duplicate name")
+	input = nil
+	press(cx, card[5], "all")
+	assert(#cx.record.picks[3].items == 4, "All workspaces must reach the full picker")
+	press(cx, card[2], "omp")
+	Dev.start = start
+	assert(not input, "An old card must not start OMP against a replacement inventory")
+end)
+
+test("the hidden sidebar tracks attention across splits and Go to focuses the exact agent", function()
+	local cx, state = world()
+	Shim.cx, Shim.kv.sidebar = cx, false
+	table.insert(state.panes, { pane = 201, tab = 20, kind = "agent", cwd = beta.path })
+	local first = { pane = 200, state = "working", command = "omp", last_message = "private" }
+	local second = { pane = 201, state = "waiting_input", command = "omp" }
+	cx.agents = { list = function() return { first, second } end }
+	menu(cx)
+	local function emit(name, event)
+		for _, handler in Shim.handlers[name] do handler(event, cx) end
+		Shim.settle()
+	end
+	local function badge() return Shim.widgets.dev.render(nil).text end
+	assert(badge() == "dev ①" and preview()[1].text == "Waiting")
+	press(cx, preview()[1], "go")
+	assert(state.current == 2 and state.focused == 201)
+	emit("focus", { pane = 201 })
+	assert(badge() == "dev ①", "Focus does not answer an input request")
+	first.state = "idle"
+	emit("agent_finished", { pane = 200, result = "done" })
+	emit("agent_state", { pane = 200, old = "working", new = "idle" })
+	assert(badge() == "dev ②" and preview()[1].text == "Finished")
+	press(cx, preview()[1], "go")
+	assert(state.focused == 200)
+	emit("focus", { pane = 200 })
+	assert(badge() == "dev ①" and preview()[1].text == "Waiting")
+	second.state = "working"
+	emit("agent_state", { pane = 201, old = "waiting_input", new = "working" })
+	assert(badge() == "dev" and preview()[1].text == "Working")
+	second.state = "idle"
+	emit("agent_finished", { pane = 201, result = "failed" })
+	assert(badge() == "dev ①" and preview()[1].text == "Failed")
+	table.remove(state.panes)
+	press(cx, preview()[1], "go")
+	assert(state.focused == 200 and #cx.record.toasts > 0, "A removed agent must not redirect to another split")
+	emit("pane_closed", { pane = 201 })
+	assert(badge() == "dev")
 end)
 
 test("the hover preview stays short when many workspaces are registered", function()
@@ -95,10 +164,8 @@ test("the hover preview stays short when many workspaces are registered", functi
 	cx.pick = function(_, opts) return { next = function() end } end
 	menu(cx)
 	Dev.workspaces = workspaces
-	local lines = {}
-	for line in string.gmatch(Shim.widgets.dev.render(nil).title, "[^\n]+") do table.insert(lines, line) end
-	assert(#lines == 9, "The hover preview must cap its rows, not list every workspace: " .. #lines .. " lines")
-	assert(lines[9] == "+4 more", "The hover preview must count the hidden workspaces: " .. tostring(lines[9]))
+	local card = preview()
+	assert(#card == 9 and card[9].text == "+4 more", "The card must cap the list and count the hidden workspaces")
 end)
 
 test("selecting another root's open workspace focuses its existing pane", function()
@@ -189,8 +256,20 @@ test("the widget toggles immediately while CLI inventory is still pending", func
 	assert(next(cx.native_panes) ~= nil and Shim.kv.sidebar == true,
 		"Widget click waited for CLI inventory instead of opening the sidebar immediately")
 	assert(#cx.record.picks == 0, "Widget click must not open an intermediate Show/Hide picker")
+	local old = cx:new_block("devcli.panel", nil, "beside", {})
+	cx.layout:park(old)
+	local other = cx:new_block("other.panel", nil, "beside", {})
 	Shim.commands[id].run(cx)
 	assert(Shim.kv.sidebar == false, "The next widget click must hide the sidebar")
+	assert(cx.session:pane(other), "Hide must not close unrelated panes")
+	for _, info in cx.session:panes() do
+		assert(info.block ~= "devcli.panel", "A hidden widget must leave no live navigator in the session deck")
+	end
+	cx.layout:close(other)
+	Shim.commands[id].run(cx)
+	local pane, entry = next(cx.native_panes)
+	assert(entry and entry.info.tab == 7 and not entry.info.parked and not next(cx.native_panes, pane),
+		"Another widget click must show exactly one docked navigator")
 end)
 
 assert(failures == 0, tostring(failures) .. " widget scenarios failed")

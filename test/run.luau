@@ -509,6 +509,7 @@ end
 section("empty workspace: update plan, other folders, description")
 do
 	click(s, "ws=from-plugin")
+	click(s, "ws.tab=repositories")
 	local w = Store.workspace(s, "from-plugin")
 	local _, main = screen_text(s)
 	local up = button_props(main, "update=from-plugin")
@@ -860,7 +861,7 @@ do
 	check("broken ws.md: error toast, file untouched", last.level == "error" and has(last.text, "Description not changed") and fs.readFile(md) == disk, serde.encode("json", last))
 	buf.text, buf.dirty = good, false
 	Shim.commands.sidebar.run(cx)
-	check("toggle parks the sidebar without destroying context", entry.info.parked == true and cx.native_panes[pane] == entry)
+	check("toggle removes the sidebar from the session", cx.session:pane(pane) == nil)
 end
 
 section("host block: create and add forms")
@@ -955,9 +956,12 @@ do
 	check("Open reuses the registered native block regardless of title", #cx.record.blocks == count)
 	Shim.route({ url = "devcli://surface?value=sidebar" }, cx)
 	Shim.commands.open.run(cx)
-	check("Hide parks the chosen native sidebar", entry.info.parked == true)
+	check("Hide leaves no navigator in the deck", next(cx.native_panes) == nil)
 	Shim.commands.open.run(cx)
-	check("Show reuses its parked state", entry.info.parked == false and #cx.record.blocks == count)
+	Shim.settle()
+	local restored, visible = next(cx.native_panes)
+	check("Show returns to one usable workspace list", visible and not visible.info.parked
+		and not next(cx.native_panes, restored) and has_kind(visible.view.main, "input") and visible.state.store.screen == "home")
 end
 
 -- Report -----------------------------------------------------------------------------------------------------

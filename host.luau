@@ -289,14 +289,32 @@ local function poll(state)
 		if stamp ~= state.seen or tern.now() - state.polled >= POLL_MS then
 			state.seen, state.polled = stamp, tern.now()
 			Store.refresh(state.store, nil)
+		elseif state.store.screen == "home" then
+			-- Age only observed transitions. Reuse the block timer, never poll dev for time labels.
+			local now = os.time()
+			for _, entry in Store.presence_map(state.store) do
+				local at = entry.agent and entry.agent.at
+				if at and (now - at < 60 or (now - at) // 60 ~= ((state.age_tick or now) - at) // 60) then
+					state.store.env.redraw(nil)
+					break
+				end
+			end
+			state.age_tick = now
 		end
 		poll(state)
 	end)
 end
 
 -- Only an explicit placement requests sizing; later manual divider changes remain untouched.
+local LAYOUT_SETTLE_MS = 120
+
 local function report_width(state, cx)
-	if not state.width_request or not state.cols or state.cols <= 0 then return end
+	if not state.width_request then return end
+	if not state.cols then
+		-- cx.cols can still contain the provisional 80 cells until the first resize.
+		cx:open("devcli://sidebar.width?pane=" .. tostring(cx.pane) .. "&request=" .. state.width_request)
+		return
+	end
 	local request = state.width_request
 	state.width_request = nil
 	cx:open("devcli://sidebar.width?pane=" .. tostring(cx.pane) .. "&cols=" .. tostring(state.cols) .. "&request=" .. request)
@@ -305,7 +323,7 @@ end
 local function measure_width(state, cx)
 	if state.width_timer then state.width_timer:cancel() end
 	-- A move reaches the host asynchronously; wait for destination resize events to settle.
-	state.width_timer = tern.timer(120, function()
+	state.width_timer = tern.timer(LAYOUT_SETTLE_MS, function()
 		state.width_timer = nil
 		if alive(state) then report_width(state, cx) end
 	end)
@@ -387,8 +405,9 @@ Panel = {
 		end
 		Store.refresh(state.store, nil)
 		poll(state)
-		-- Defer until this block is mounted, so the window can address its initial presence observation.
-		tern.timer(0, function()
+		-- A zero-delay callback can run before the host accepts events for this pane.
+		-- Request the snapshot and placement measurement after the split settles.
+		tern.timer(LAYOUT_SETTLE_MS, function()
 			if alive(state) then cx:open("devcli://presence.refresh") end
 		end)
 		return state
@@ -475,6 +494,9 @@ Panel = {
 				Store.dispatch(s, cx, "modal.close", nil)
 			elseif s.ask then
 				s.ask = nil
+			elseif s.sort_open then
+				s.sort_open = nil
+				cx:render()
 			elseif s.screen == "home" and field(state, "f_filter") ~= "" then
 				set_field(state, "f_filter", "")
 				s.cursor = nil

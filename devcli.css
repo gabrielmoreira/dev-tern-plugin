@@ -3,7 +3,7 @@
    background and inset rings only, never padding or borders, so row text does not move when they toggle. */
 
 /* The root is a column: toolbar, filter and alerts are fixed, only the body scrolls. */
-[data-role='devcli.root'] {
+.sf.sf-col[data-role='devcli.root'] {
 	display: flex;
 	flex-direction: column;
 	height: 100%;
@@ -97,7 +97,7 @@
 	color: var(--t3);
 }
 
-[data-role='devcli.list'] {
+.sf.sf-col[data-role='devcli.list'] {
 	gap: 0;
 }
 
@@ -106,8 +106,13 @@
 [data-role='devcli.ws-cursor'],
 [data-role='devcli.ws-active'],
 [data-role='devcli.ws-cursor-active'] {
-	padding: 5px 8px;
-	gap: 1px;
+	box-sizing: border-box;
+	width: 100%;
+	min-width: 0;
+	align-items: center;
+	flex-wrap: nowrap;
+	padding: 8px;
+	gap: 8px;
 	border-radius: var(--r-ctl, 8px);
 	cursor: pointer;
 	overflow-wrap: anywhere;
@@ -138,6 +143,18 @@
 	background: var(--l1);
 }
 
+.sf.sf-col[data-role='devcli.ws-info'] {
+	flex: 1 1 0;
+	min-width: 0;
+	gap: 1px;
+}
+
+[data-role='devcli.ws-top'],
+[data-role='devcli.ws-sub'] {
+	width: 100%;
+	min-width: 0;
+}
+
 [data-role='devcli.ws-top'],
 [data-role='devcli.mirror-top'],
 [data-role='devcli.mirror-sub'] {
@@ -155,41 +172,61 @@
 	text-overflow: ellipsis;
 }
 
-/* Keep presence beside a short name; the name alone shrinks when its title cluster runs out of width. */
-[data-role='devcli.ws-title'] {
-	flex: 1 1 0;
-	min-width: 0;
-	align-items: center;
-	justify-content: flex-start;
-	flex-wrap: nowrap;
-	gap: 4px;
+[data-role='devcli.ws-top'] > :not([data-role='devcli.ws-name']) {
+	flex: none;
 }
 
-[data-role='devcli.ws-title'] > [data-role='devcli.ws-name'] {
-	flex: 0 1 auto;
+.sf.sf-button[data-role='devcli.ws-presence'],
+.sf.sf-button[data-role='devcli.ws-open'] {
+	flex: none;
+	min-width: 64px;
+	color: var(--t2);
 }
 
-[data-role='devcli.ws-top'] > :not([data-role='devcli.ws-title']),
-[data-role='devcli.ws-title'] > :not([data-role='devcli.ws-name']) {
-	flex: 0 0 auto;
-}
-
-[data-role='devcli.ws-presence'],
-[data-role='devcli.ws-presence-unknown'] {
-	min-width: 0;
-	padding: 0 4px;
-	gap: 2px;
+.sf.sf-button[data-role='devcli.ws-presence'] {
+	background: rgb(from var(--accent) r g b / 9%);
 	color: var(--accent);
 }
 
-[data-role='devcli.ws-presence-unknown'] {
-	color: var(--t3);
+.sf.sf-button[data-role='devcli.ws-sort'] {
+	color: var(--accent);
+	letter-spacing: normal;
+}
+
+[data-role='devcli.ws-dot'] {
+	align-self: flex-start;
+	margin-top: 3px;
+	font-size: 10px;
+}
+
+.sf.sf-col[data-role='devcli.ws-target'] {
+	align-items: flex-end;
+	flex: none;
+	gap: 1px;
+}
+
+[data-role='devcli.ws-age'] {
+	padding-right: 5px;
+	font-size: 11px;
+	font-variant-numeric: tabular-nums;
+}
+
+[data-role='devcli.ws-info'] > [data-role='devcli.ws-name'] {
+	flex: none;
+	width: 100%;
+}
+
+[data-role='devcli.ws-group']:not(:first-child) {
+	border-top: 1px solid rgb(from var(--t3) r g b / 20%);
+	margin-top: 6px;
 }
 
 [data-role='devcli.ws-group'] {
-	padding: 6px 8px 2px;
-	font-size: 11px;
-	letter-spacing: 0.04em;
+	padding: 12px 8px 4px;
+	font-size: 10px;
+	font-weight: 600;
+	letter-spacing: 0.08em;
+	text-transform: uppercase;
 	color: var(--t3);
 	cursor: default;
 }
@@ -200,7 +237,11 @@
 	color: var(--t3);
 }
 
+[data-role='devcli.ws-name'] > span,
+[data-role='devcli.path'] > span,
+[data-role='devcli.ws-sub'] > span,
 [data-role='devcli.ws-sub'] {
+	display: block;
 	white-space: nowrap;
 	overflow: hidden;
 	text-overflow: ellipsis;
@@ -355,12 +396,20 @@
 
 /* Fixed workspace chrome; notes never displace it. */
 [data-role='devcli.workspace-actions'],
+[data-role='devcli.workspace-options'],
 [data-role='devcli.workspace-tabs'] {
 	flex: none;
 	align-items: center;
 	flex-wrap: wrap;
 	gap: 4px;
 	padding: 4px 0 8px;
+}
+
+[data-role='devcli.workspace-options'] {
+	background: var(--l1);
+	border-radius: var(--r-ctl, 8px);
+	padding: 4px;
+	margin-bottom: 4px;
 }
 
 [data-role='devcli.workspace-tabs'] {

@@ -57,7 +57,7 @@ Shim.cx = first
 Shim.kv.sidebar, Shim.kv.surface = false, nil
 Shim.commands.sidebar.run(first)
 Shim.settle()
-local first_pane, first_entry = next(first.native_panes)
+local first_pane = next(first.native_panes)
 local second = Shim.window_cx()
 second.sessions.current = function() return { id = 2, host = 0, name = "Second" } end
 second.session.tabs = function() return { { id = 7, session = 2 } } end
@@ -65,13 +65,14 @@ focus(second)
 local _, second_entry = next(second.native_panes)
 assert(second_entry, "Enabled sidebar must appear when another session receives focus")
 Shim.commands.sidebar.run(second)
-expect(second_entry.info.parked == true, "Hide must park the current session's navigator")
+expect(next(second.native_panes) == nil, "Hide must remove the current navigator from the session, including its deck")
 focus(first)
-expect(first_entry.info.parked == true, "Returning to another session after Hide must not reveal its old sidebar")
+expect(first.native_panes[first_pane] == nil, "Returning to another session after Hide must remove its old sidebar")
 Shim.commands.sidebar.run(first)
+local reopened, first_entry = next(first.native_panes)
 Shim.commands.panel.run(first)
 local placement = first.record.moves[#first.record.moves]
-expect(placement and placement.pane == first_pane and placement.dir == "right", "Open panel must place the reused navigator to the right")
+expect(placement and placement.pane == reopened and placement.dir == "right", "Open panel must place the reused navigator to the right")
 first.tab = 8
 local moves = #first.record.moves
 focus(first)
@@ -183,6 +184,43 @@ sized.tab = 11
 focus(sized)
 assert(sized_entry.state.cols == 46, "A one-column correction must not disappear when the native API uses whole cells")
 print("sidebar default width is 46 terminal columns without overriding manual resizing")
+panel.resize(sized_entry.state, 59, 30, sized_entry.cx)
+Shim.commands.sidebar.run(sized)
+focus(sized)
+assert(next(sized.native_panes) == nil, "A focus event must not restore a hidden sidebar or leave a deck card")
+-- On a fresh mount Tern can deliver resize without delivering either measurement event.
+local function drop_measure(self, pane, ev)
+	if ev.act ~= "sidebar.measure" then event(self, pane, ev) end
+end
+sized.session.event = drop_measure
+Shim.commands.sidebar.run(sized)
+Shim.settle()
+local _, restored = next(sized.native_panes)
+panel.resize(restored.state, 36, 30, restored.cx)
+Shim.settle()
+assert(restored.state.cols == 59 and sized.record.blocks[#sized.record.blocks].opts.dir == "left",
+	"Reopening must restore the chosen width and edge on a fresh block")
+
+-- A tab revealed by Go to may not deliver an initial resize. The host still reports
+-- a provisional 80 in cx.cols even when the new split is only 36 cells wide.
+Shim.commands.sidebar.run(sized)
+sized.session.event = event
+local resize = panel.resize
+panel.resize = nil
+Shim.commands.sidebar.run(sized)
+panel.resize = resize
+local _, unmeasured = next(sized.native_panes)
+unmeasured.cx.cols = 80
+local actual = 36
+sized.layout.resize = function(_, pane, _, cells)
+	actual += cells
+	local entry = sized.native_panes[pane]
+	panel.resize(entry.state, actual, 30, entry.cx)
+	return true
+end
+Shim.settle()
+assert(actual == 59, "An unmeasured split must recover the chosen width without trusting provisional cx.cols")
+Shim.commands.sidebar.run(sized)
 
 -- The native close button is a visibility choice, not a missing pane to recreate.
 local dismissed = Shim.window_cx()
@@ -200,6 +238,13 @@ Shim.commands.sidebar.run(dismissed)
 Shim.settle()
 assert(next(dismissed.native_panes) ~= nil and Shim.kv.sidebar == true,
 	"An explicit toggle must reopen a manually closed sidebar")
+local just_closed = next(dismissed.native_panes)
+dismissed.layout:close(just_closed)
+for _, handler in Shim.handlers.pane_closed or {} do handler({ pane = just_closed }, dismissed) end
+Shim.commands.sidebar.run(dismissed)
+Shim.settle()
+assert(next(dismissed.native_panes) ~= nil and Shim.kv.sidebar == true,
+	"Clicking immediately after X must reopen without waiting for focus reconciliation")
 
 local parked = Shim.window_cx()
 Shim.cx = parked

@@ -54,6 +54,50 @@ local function fresh_sessions(cx, host)
 	return sessions
 end
 
+-- Only events carry a transition we can date. A first snapshot can show a running
+-- agent, but tells us neither when it started nor why an idle agent stopped.
+local transitions, sequence = {}, 0
+function WorkspaceSessions.agent_event(ev)
+	local state = ev.result or ev.new
+	if state == "closed" or state == "exited" then
+		transitions[ev.pane] = nil
+	elseif state == "idle" then
+		-- The idle notification can arrive on either side of agent_finished.
+		local last = transitions[ev.pane]
+		if last and not last.finished then transitions[ev.pane] = nil end
+	else
+		sequence += 1
+		transitions[ev.pane] = { state = state, at = os.time(), sequence = sequence, finished = ev.result ~= nil }
+	end
+end
+
+function WorkspaceSessions.seen(pane)
+	local last = transitions[pane]
+	if last and last.finished then last.seen = true end
+end
+
+local function agent_status(pane, agent)
+	local last = transitions[pane.pane]
+	local state = agent.state
+	if state == "idle" then
+		if last and last.finished then
+			if last.seen then return nil end
+			state = last.state
+		elseif pane.alert then
+			state = "alert"
+		else
+			return nil
+		end
+	elseif state ~= "working" and state ~= "waiting_input" then
+		return nil
+	end
+	if last and state ~= last.state then last = nil end
+	-- Do not copy prompts, replies, command arguments or model metadata into the host block.
+	local command = if type(agent.command) == "string" then string.lower(agent.command) else ""
+	local name = if string.find(command, "%f[%w]omp%f[%W]") then "OMP" else "Agent"
+	return { state = state, name = name, at = last and last.at, sequence = last and last.sequence }
+end
+
 -- Root-independent snapshot of this window's current host; failures are unavailable, never empty-but-complete.
 function WorkspaceSessions.observe(cx)
 	local snapshot = { available = false, complete = false, host = nil, sessions = {}, tabs = {}, panes = {} }
@@ -72,10 +116,20 @@ function WorkspaceSessions.observe(cx)
 				table.insert(out.tabs, { id = tab.id, session = tab.session, name = tab.name, title = tab.title })
 			end
 		end
+		local agents = {}
+		if cx.agents then
+			local listed, blocks = pcall(function() return cx.agents:list() end)
+			if listed then
+				for _, agent in blocks do agents[agent.pane] = agent end
+			end
+		end
 		for _, pane in cx.session:panes() do
 			if pane.tab and tabs[pane.tab] then
+				local agent = agents[pane.pane]
 				table.insert(out.panes, {
-					pane = pane.pane, tab = pane.tab, kind = pane.kind, cwd = pane.cwd, path = pane.path,
+					pane = pane.pane, tab = pane.tab, kind = pane.kind, path = pane.path,
+					cwd = if agent and agent.cwd and agent.cwd ~= "" then agent.cwd else pane.cwd,
+					agent = if agent then agent_status(pane, agent) else nil,
 					block = pane.block, parked = pane.parked,
 				})
 			end
@@ -240,6 +294,15 @@ function WorkspaceSessions.show_open(cx, workspace, opts)
 		if not live(cx, workspace, opts) then return end
 		local observation = WorkspaceSessions.observe(cx)
 		local entry = presence(observation, workspace, opts)
+		if workspace.agent_pane then
+			local target = entry and entry.agent
+			if target and target.pane == tonumber(workspace.agent_pane) then
+				focus_destination(cx, target)
+			else
+				cx:toast("info", "Agent changed", "Choose " .. tostring(workspace.name) .. " again.")
+			end
+			return
+		end
 		local destinations = if entry then entry.destinations else {}
 		if #destinations == 0 then
 			if observation.available then

@@ -228,12 +228,6 @@ local function toolbar(s)
 	for _, item in NAV do
 		table.insert(nav, button(item[1], item[2], { variant = "quiet", on = top == item[2], key = "nav-" .. item[2] }))
 	end
-	table.insert(nav, button("", "sync.data", {
-		icon = "cloud",
-		variant = "quiet",
-		title = "Sync providers (dev sync data): repository lists, pull requests and work items",
-		key = "sync",
-	}))
 	local bar = with(ui.row({
 		with(ui.row({
 			with(ui.badge(root_label, if is_default or not entry then "accent" else "warning"), {
@@ -246,9 +240,13 @@ local function toolbar(s)
 			}),
 		}), { role = role("title") }),
 		with(ui.row({
+			button("Sync", "sync.data", {
+				variant = "quiet", key = "sync",
+				title = "Sync providers (dev sync data): repository lists, pull requests and work items",
+			}),
 			button("", "refresh", { icon = "refresh", variant = "quiet", title = "Reload from dev", busy = s.loading, key = "reload" }),
 			button("New", if s.screen == "worksets" then "workset.new" else "create", { icon = "plus", variant = "primary", title = if s.screen == "worksets" then "New workset" else "New workspace", key = "new" }),
-			button("", "settings", { icon = "sliders", variant = "quiet", title = "dev settings", key = "settings" }),
+			if s.screen ~= "ws" then button("", "settings", { icon = "sliders", variant = "quiet", title = "dev settings", key = "settings" }) else nil,
 		}), { role = role("tools") }),
 	}), { role = role("bar"), key = "bar" })
 	return with(ui.col({ bar, with(ui.row(nav), { role = role("nav"), key = "nav" }) }), { role = role("header"), key = "header" })
@@ -360,14 +358,36 @@ local function timestamp(value): number?
 	return days * 86400 + h * 3600 + minute * 60 + second - offset
 end
 
-local function age(value): string?
-	local then_at = timestamp(value)
-	if not then_at then return nil end
+local function elapsed(then_at, show_seconds): string
 	local seconds = math.max(0, os.time() - then_at)
+	if show_seconds and seconds < 60 then return tostring(seconds) .. "s" end
 	if seconds < 3600 then return tostring(math.floor(seconds / 60)) .. "m" end
 	if seconds < 86400 then return tostring(math.floor(seconds / 3600)) .. "h" end
 	if seconds < 604800 then return tostring(math.floor(seconds / 86400)) .. "d" end
 	return tostring(math.floor(seconds / 604800)) .. "w"
+end
+
+local function age(value): string?
+	local then_at = timestamp(value)
+	return if then_at then elapsed(then_at, false) else nil
+end
+
+local statuses = {
+	waiting_input = "Waiting for input", done = "Finished", failed = "Failed",
+	working = "Working", alert = "Unread alert",
+}
+
+function View.agent_status(agent)
+	return if agent.state == "waiting_input" then "Waiting" else statuses[agent.state]
+end
+
+function View.agent_label(agent)
+	return agent.name .. " · " .. statuses[agent.state]
+end
+
+local function group_of(entry)
+	if not entry or not entry.agent then return "other" end
+	return if entry.attention > 0 then "attention" else "working"
 end
 
 local function pr_dates(pr)
@@ -416,15 +436,29 @@ function View.filtered(s, collection: string): { any }
 	local source, text
 	if collection == "home" or collection == "workspaces" then
 		source = table.clone(s.workspaces)
-		-- Workspaces this window observes in a tab come first; each group keeps the alphabetic order, and health
-		-- never reorders rows. Grouping happens before filtering and paging so keyboard order is the visual order.
-		local seen = Store.presence_map(s)
-		local function open(w): boolean return seen[Store.norm(w.path)] ~= nil end
-		table.sort(source, function(a, b)
-			local x, y = open(a), open(b)
-			if x ~= y then return x end
-			return by_name(a, b)
-		end)
+		-- Sort before filtering and paging so arrow keys and rows follow the same order.
+		if s.workspace_sort == "name" then
+			table.sort(source, by_name)
+		elseif s.workspace_sort == "created" then
+			local created = {}
+			for _, w in source do created[w] = timestamp(w.createdAt) or 0 end
+			table.sort(source, function(a, b)
+				if created[a] ~= created[b] then return created[a] > created[b] end
+				return by_name(a, b)
+			end)
+		else
+			local seen = Store.presence_map(s)
+			table.sort(source, function(a, b)
+				local x, y = seen[Store.norm(a.path)], seen[Store.norm(b.path)]
+				if not x or not y then
+					if x ~= y then return x ~= nil end
+				else
+					if Store.agent_before(x.agent, y.agent) then return true end
+					if Store.agent_before(y.agent, x.agent) then return false end
+				end
+				return by_name(a, b)
+			end)
+		end
 		text = function(w) return workspace_text(s, w) end
 	elseif collection == "worksets" then
 		source = table.clone(s.worksets or {})
@@ -473,7 +507,15 @@ function View.page(s, collection: string)
 	local n = math.clamp(want, 1, pages)
 	local first, last = (n - 1) * PAGE + 1, math.min(#all, n * PAGE)
 	local of = if key == "home" then #s.workspaces elseif key == "mirrors" then #s.mirrors else #(s[key] or {})
-	return { rows = table.move(all, first, last, 1, {}), page = n, pages = pages, total = #all, of = of, first = first, last = last }
+	local groups
+	if key == "home" and s.workspace_sort == "activity" then
+		groups = {}
+		for _, w in all do
+			local group = group_of(Store.presence_for(s, w))
+			groups[group] = (groups[group] or 0) + 1
+		end
+	end
+	return { rows = table.move(all, first, last, 1, {}), groups = groups, page = n, pages = pages, total = #all, of = of, first = first, last = last }
 end
 
 -- Names of the workspace rows on screen, top to bottom (what the arrow keys walk).
@@ -523,7 +565,7 @@ local function presence_text(s, w): string
 			end
 			table.insert(lines, string.format("• %s › %s", tostring(d.session_name), tostring(d.tab_name)))
 		end
-		table.insert(lines, "Click the icon to choose a tab or session")
+		table.insert(lines, "Go to an existing tab or session")
 		return table.concat(lines, "\n")
 	elseif type(s.presence) == "table" and s.presence.available == true then
 		return "Not observed in this window's sessions (other windows are not checked)"
@@ -531,36 +573,65 @@ local function presence_text(s, w): string
 	return "Open tabs unknown: the window has not reported its sessions"
 end
 
-local function workspace_row(s, w)
+local function workspace_status(s, w)
 	local label, tone = Store.health(s, w)
+	if label == "empty" then return "No repositories", tone end
+	if label == "unchecked" or label == "?" then return "Not checked", tone end
+	return label, tone
+end
+
+local function workspace_row(s, w)
+	local label, tone = workspace_status(s, w)
 	local mounts = tonumber(w.mountCount) or 0
-	local sub = mounts .. (if mounts == 1 then " mount" else " mounts")
-	if w.description and w.description ~= "" then
-		sub ..= " · " .. bounded((string.gsub(tostring(w.description), "%s+", " ")), MAX_DESC)
-	end
 	local active = s.active_ws == w.name
 	local cursor = s.cursor == w.name
 	local mark = if cursor and active then "ws-cursor-active" elseif cursor then "ws-cursor" elseif active then "ws-active" else "ws"
 	local entry = Store.presence_for(s, w)
-	local title = { with(ui.text(ui.span(tostring(w.name), "strong")), { role = role("ws-name") }) }
-	if entry then
-		table.insert(title, with(button(if entry.count > 1 then tostring(entry.count) else "", act("presence", w.name), {
-			icon = "layers",
-			variant = "quiet",
-			title = presence_text(s, w),
-			key = "presence:" .. w.name,
+	local agent = entry and entry.agent
+	if agent then
+		local color = if agent.state == "working" then "accent" elseif agent.state == "done" then "success"
+			elseif agent.state == "failed" then "error" else "warning"
+		local right = {}
+		if agent.at then
+			table.insert(right, with(ui.text(ui.span(elapsed(agent.at, true) .. " ago", "muted")), { role = role("ws-age") }))
+		end
+		table.insert(right, with(button("Go to", act("presence", w.name), {
+			variant = "quiet", icon = "open", key = "presence:" .. w.name, title = presence_text(s, w),
 		}), { role = role("ws-presence") }))
-	else
-		table.insert(title, with(button("?", act("presence", w.name), {
-			variant = "quiet",
-			title = presence_text(s, w),
-			key = "presence:" .. w.name,
-		}), { role = role("ws-presence-unknown") }))
+		return with(ui.row({
+			with(ui.text(ui.span("●", color)), { role = role("ws-dot") }),
+			with(ui.col({
+				with(ui.text(ui.span(tostring(w.name), "strong")), { role = role("ws-name") }),
+				with(ui.text(ui.span(View.agent_label(agent), color)), { role = role("ws-sub") }),
+			}), { role = role("ws-info") }),
+			with(ui.col(right), { role = role("ws-target") }),
+		}), {
+			key = "ws:" .. w.name, role = role(mark), actions = { click = act("ws", w.name) },
+			title = w.name .. "\n" .. w.path .. "\n" .. presence_text(s, w) .. "\nClick to inspect",
+		})
 	end
-	local top = { with(ui.row(title), { role = role("ws-title") }), ui.badge(label, tone) }
-	return with(ui.col({
-		with(ui.row(top), { role = role("ws-top") }),
-		with(ui.text(ui.span(sub, "muted")), { role = role("ws-sub") }),
+	local sub = {}
+	if active then table.insert(sub, "Current") end
+	if entry then table.insert(sub, tab_count(entry.count)) end
+	if mounts > 0 then table.insert(sub, tostring(mounts) .. (if mounts == 1 then " repo" else " repos")) end
+	if w.description and w.description ~= "" then
+		table.insert(sub, bounded((string.gsub(tostring(w.description), "%s+", " ")), MAX_DESC))
+	elseif mounts == 0 then
+		table.insert(sub, label)
+	end
+	local top = { with(ui.text(ui.span(tostring(w.name), "strong")), { role = role("ws-name") }) }
+	if mounts > 0 and label ~= "Not checked" then table.insert(top, ui.badge(label, tone)) end
+	local action = if entry then "presence" else "open"
+	return with(ui.row({
+		with(ui.col({
+			with(ui.row(top), { role = role("ws-top") }),
+			with(ui.text(ui.span(table.concat(sub, " · "), "muted")), { role = role("ws-sub") }),
+		}), { role = role("ws-info") }),
+		with(button(if entry then "Go to" else "Open", act(action, w.name), {
+			icon = if entry then "layers" else "open",
+			variant = "quiet", title = if entry then presence_text(s, w) else "Choose a session for " .. w.name,
+			key = action .. ":" .. w.name,
+		}), { role = role(if entry then "ws-presence" else "ws-open") }),
 	}), {
 		key = "ws:" .. w.name,
 		role = role(mark),
@@ -568,6 +639,7 @@ local function workspace_row(s, w)
 			.. "\n"
 			.. tostring(w.path)
 			.. "\n"
+			.. (if mounts > 0 then "Git status: " .. label .. "\n" else "No repositories\n")
 			.. presence_text(s, w)
 			.. (if active then "\nThe focused pane is in this workspace" else "")
 			.. "\nClick to inspect",
@@ -675,7 +747,17 @@ local function home(s)
 	end
 	if s.workspaces_stale then table.insert(kids, hint("Showing the last successful workspace list. It is stale until a refresh succeeds.")) end
 	local p = View.page(s, "home")
-	table.insert(kids, collection_head("Workspaces", p, nil))
+	local sort = s.workspace_sort or "activity"
+	table.insert(kids, collection_head("Workspaces", p, button(Store.workspace_sorts[sort] .. (if s.sort_open then " ▴" else " ▾"), "ws.sort", {
+		variant = "quiet", title = "Group by agent activity or sort all workspaces", role = role("ws-sort"),
+	})))
+	if s.sort_open then
+		local options = {}
+		for _, key in { "activity", "name", "created" } do
+			table.insert(options, button(Store.workspace_sorts[key], act("ws.sort", key), { variant = "quiet", on = key == sort }))
+		end
+		table.insert(kids, with(ui.row(options), { role = role("workspace-options"), key = "workspace-sort" }))
+	end
 	if s.loading and #s.workspaces == 0 then
 		table.insert(kids, ui.progress(nil, "Reading workspaces…"))
 	elseif p.total == 0 then
@@ -683,23 +765,16 @@ local function home(s)
 	end
 	if #p.rows > 0 then
 		local rows = {}
-		local open_rows = 0
-		for _, w in p.rows do
-			if Store.presence_for(s, w) then open_rows += 1 end
-		end
-		-- Headings only when they separate something: this page holds observed rows, or continues past them.
-		local grouped = open_rows > 0 or (p.page > 1 and next(Store.presence_map(s)) ~= nil)
+		local labels = { attention = "Needs attention", working = "Working", other = "Other workspaces" }
 		local last_group = nil
 		for _, w in p.rows do
-			if grouped then
-				local group = if Store.presence_for(s, w) then "open" else "other"
-				if group ~= last_group then
-					last_group = group
-					table.insert(rows, with(ui.text(ui.span(if group == "open" then "Open in Tern" else "Other workspaces", "muted")), {
-						role = role("ws-group"),
-						key = "ws-group:" .. group,
-					}))
-				end
+			local group = p.groups and group_of(Store.presence_for(s, w))
+			if group and group ~= last_group then
+				last_group = group
+				local title = labels[group] .. (if group == "other" then "" else " · " .. tostring(p.groups[group]))
+				table.insert(rows, with(ui.text(ui.span(title, if group == "attention" then "warning" else "muted")), {
+					role = role("ws-group"), key = "ws-group:" .. group,
+				}))
 			end
 			table.insert(rows, workspace_row(s, w))
 		end
@@ -1028,35 +1103,36 @@ end
 local function workspace_chrome(s): { any }
 	local w = Store.workspace(s, s.selected)
 	if not w then return {} end
-	local empty = (tonumber(w.mountCount) or 0) == 0
+	local entry = Store.presence_for(s, w)
 	local active = workspace_tab(s, w.name)
 	local tabs = {}
 	for _, t in WS_TABS do
 		table.insert(tabs, button(t[2], act("ws.tab", t[1]), { variant = "quiet", on = active == t[1], key = "tab-" .. t[1] }))
 	end
-	return {
-		with(ui.row({
-			button("Open in session…", act("open", w.name), { variant = "primary", icon = "open", title = "Choose the Tern session for this workspace, or start a new one" }),
-			button("Start OMP", act("start", w.name), { icon = "play", title = "dev ws start: start or focus OMP in HerdR" }),
-			button("Update…", act("update", w.name), {
-				icon = "download",
-				title = "Plan first (dev ws update --dry-run), then apply",
-				disabled = if empty then "ws.md lists no repositories to update" else nil,
-			}),
-			button("Add repo", act("add", w.name), { icon = "plus" }),
-			button("Check remotes", act("check", w.name), {
-				icon = "cloud",
-				title = "dev ws status --refresh: fetch the remotes, then compare (slow)",
-				disabled = if empty then "ws.md lists no repositories" else nil,
-			}),
-		}), { role = role("workspace-actions"), key = "workspace-actions" }),
-		with(ui.row(tabs), { role = role("workspace-tabs"), key = "workspace-tabs" }),
-	}
+	local actions = {}
+	if entry then
+		table.insert(actions, button("Go to", act("presence", w.name), { variant = "primary", icon = "layers", title = presence_text(s, w) }))
+	end
+	table.insert(actions, button("Open", act("open", w.name), {
+		variant = if entry then "quiet" else "primary", icon = "open", title = "Choose a Tern session or start a new one",
+	}))
+	table.insert(actions, button("Start OMP", act("start", w.name), { icon = "play", title = "Start or focus OMP in HerdR" }))
+	table.insert(actions, button("More", "ws.more", { variant = "quiet", on = s.workspace_more, title = "Workspace options and preferences" }))
+	local chrome = { with(ui.row(actions), { role = role("workspace-actions"), key = "workspace-actions" }) }
+	if s.workspace_more then
+		table.insert(chrome, with(ui.row({
+			button("Edit ws.md", act("manifest", w.name), { variant = "quiet", icon = "pencil" }),
+			button("Description", act("describe", w.name), { variant = "quiet", title = "Edit workspace description" }),
+			button("Settings", "settings", { variant = "quiet", icon = "sliders" }),
+		}), { role = role("workspace-options"), key = "workspace-options" }))
+	end
+	table.insert(chrome, with(ui.row(tabs), { role = role("workspace-tabs"), key = "workspace-tabs" }))
+	return chrome
 end
 
 -- Full Markdown context is the last section of Overview, never mixed with repository or file navigation.
-local function notes_section(files, name: string)
-	local head = section("Workspace notes", nil, button("Edit", act("manifest", name), { icon = "pencil", variant = "quiet", title = "Edit ws.md" }))
+local function notes_section(files)
+	local head = section("Workspace notes", nil, nil)
 	local manifest = files and files.manifest
 	if manifest == nil then
 		return { head, ui.progress(nil, "Reading ws.md…") }
@@ -1083,7 +1159,7 @@ local function workspace(s)
 		return { hint("This workspace is gone. Go back and reload.") }
 	end
 	local files = (s.files or {})[w.name]
-	local label, tone = Store.health(s, w)
+	local label, tone = workspace_status(s, w)
 	local empty = (tonumber(w.mountCount) or 0) == 0
 	local tab = workspace_tab(s, w.name)
 	local st = s.status[w.name]
@@ -1109,6 +1185,17 @@ local function workspace(s)
 		table.insert(kids, section("Repositories", tonumber(w.mountCount) or 0, if can_remove
 			then button("Remove all…", act("remove.all", w.name), { icon = "trash", variant = "quiet", title = "Remove every mount, one at a time; stops at the first refusal" })
 			else nil))
+		table.insert(kids, with(ui.row({
+			button("Add repo", act("add", w.name), { icon = "plus" }),
+			button("Update…", act("update", w.name), {
+				icon = "download", title = "Review the update plan before applying",
+				disabled = if empty then "ws.md lists no repositories to update" else nil,
+			}),
+			button("Check remotes", act("check", w.name), {
+				icon = "cloud", title = "Fetch the remotes and compare revisions",
+				disabled = if empty then "ws.md lists no repositories" else nil,
+			}),
+		}), { role = role("actions"), key = "repository-actions" }))
 		if empty then
 			table.insert(kids, hint("No repositories in ws.md yet. Add one to start working."))
 		else
@@ -1154,14 +1241,7 @@ local function workspace(s)
 		button("", act("copy", tostring(w.path)), { icon = "copy", variant = "quiet", title = "Copy workspace path" }),
 	}), { role = role("desc"), key = "path" }))
 	if w.description and w.description ~= "" then
-		table.insert(kids, with(ui.row({
-			ui.text(ui.span(bounded(w.description, 400), "muted")),
-			button("", act("describe", w.name), { icon = "pencil", variant = "quiet", title = "Edit description" }),
-		}), { role = role("desc"), key = "desc" }))
-	else
-		table.insert(kids, with(ui.row({
-			button("Add description", act("describe", w.name), { icon = "pencil", variant = "quiet" }),
-		}), { role = role("desc"), key = "desc" }))
+		table.insert(kids, hint(bounded(w.description, 400)))
 	end
 	local facts_rows = {
 		{ ui.span("Status", "muted"), ui.span(label, tone) },
@@ -1173,7 +1253,7 @@ local function workspace(s)
 	if activity then
 		for _, n in activity do table.insert(kids, n) end
 	end
-	for _, n in notes_section(files, w.name) do table.insert(kids, n) end
+	for _, n in notes_section(files) do table.insert(kids, n) end
 	return kids
 end
 

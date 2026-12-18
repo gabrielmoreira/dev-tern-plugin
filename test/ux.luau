@@ -157,6 +157,15 @@ detail.files = {
 local overview = collect((View.render(detail, {})))
 assert(overview.actions["ws.tab=repositories"] and overview.actions["ws.tab=files"] and overview.actions["ws.tab=overview"], "Every workspace tab must be reachable from the overview")
 assert(not overview.actions["files.toggle=/w/task/src"] and overview.kinds.md, "Overview shows Markdown notes, while file navigation stays in Files")
+assert(overview.actions["open=task"] and overview.actions["start=task"] and not overview.actions["presence=task"], "Do not offer Go to without a known destination")
+assert(not overview.actions["update=task"] and not overview.actions["add=task"] and not overview.actions["check=task"], "Repository operations belong with repositories")
+Store.dispatch(detail, nil, "ws.more", nil)
+local more = collect((View.render(detail, {})))
+assert(more.actions["describe=task"] and more.actions["manifest=task"] and more.actions.settings, "More must expose both workspace editors and preferences")
+Store.dispatch(detail, nil, "ws.tab", "repositories")
+local repos = collect((View.render(detail, {})))
+assert(repos.actions["update=task"] and repos.actions["add=task"] and repos.actions["check=task"] and not repos.actions["describe=task"], "Changing tabs must dismiss More and show repository controls")
+Store.dispatch(detail, nil, "ws.tab", "overview")
 local main_tree = View.render(detail, {})
 local fixed_chrome = {}
 for _, child in main_tree.c or {} do

@@ -3,6 +3,7 @@
 -- forms and settings remain native overlays in the host block.
 
 local Store = require("./store")
+local View = require("./view")
 local DevCli = require("./devcli")
 local ShellEnv = require("./shellenv")
 local Redaction = require("./redaction")
@@ -137,46 +138,88 @@ local function enabled(): boolean
 end
 
 local widget_inventory, widget_failures = nil, {}
-local widget_title = "dev"
+local widget_card, widget_targets = nil, {}
+local widget_text = "dev"
+local widget_serial, preview_focus = 0, nil
 local PREVIEW_ROWS = 8
-local function update_widget_preview()
+
+-- Share the same ordering and destinations between the compact card and the full picker.
+local function update_widget_preview(focused)
+	preview_focus = focused
 	if not widget_inventory then return end
 	local presence = Store.match_presence(widget_inventory, S.presence)
-	local names, rows = {}, {}
+	local items, names = {}, {}
+	local attention = 0
 	for _, w in widget_inventory do
 		local key = string.lower(w.name)
 		names[key] = (names[key] or 0) + 1
-	end
-	for _, w in widget_inventory do
-		table.insert(rows, {
-			name = string.lower(w.name), path = w.path,
-			label = w.name .. (if names[string.lower(w.name)] > 1 then " (" .. w.path .. ")" else ""),
-			observed = presence[Store.norm(w.path)] ~= nil,
+		local entry = presence[Store.norm(w.path)]
+		local agent = entry and entry.agent
+		attention += if entry then entry.attention else 0
+		local target = w
+		if agent then
+			target = table.clone(w)
+			target.agent_pane = agent.pane
+			target.row_id = w.row_id .. "-" .. tostring(agent.pane)
+		end
+		local current = false
+		if entry then
+			for _, destination in entry.destinations do
+				if destination.pane == focused then current = true break end
+			end
+		end
+		local tabs = if entry then tostring(entry.count) .. (if entry.count == 1 then " tab" else " tabs") else nil
+		table.insert(items, {
+			detail = w.path .. " · " .. (if agent then View.agent_label(agent) else tabs or "Not observed in this window"),
+			agent = agent,
+			icon = "folder", current = current, workspace = target, tabs = tabs,
+			label = w.name, observed = entry ~= nil,
 		})
 	end
-	table.sort(rows, function(a, b)
+	table.sort(items, function(a, b)
+		if Store.agent_before(a.agent, b.agent) then return true end
+		if Store.agent_before(b.agent, a.agent) then return false end
+		if a.current ~= b.current then return a.current end
 		if a.observed ~= b.observed then return a.observed end
-		if a.name ~= b.name then return a.name < b.name end
-		return a.path < b.path
+		local la, lb = string.lower(a.label), string.lower(b.label)
+		if la ~= lb then return la < lb end
+		return a.detail < b.detail
 	end)
-	-- Rows only: the bar has one dev entry, so a header, a repeat of the click action and a footer
-	-- saying where else to switch just cost lines. The row count stays bounded at any inventory size.
-	local lines, shown = {}, 0
-	for _, row in rows do
-		if shown == PREVIEW_ROWS then break end
-		shown += 1
-		table.insert(lines, (if row.observed then "[open] " else "") .. row.label)
+	local card, targets = {}, {}
+	local shown = math.min(#items, PREVIEW_ROWS)
+	for i = 1, shown do
+		local item = items[i]
+		local w = item.workspace
+		local name = w.name
+		if names[string.lower(name)] > 1 then
+			name = View.bounded(name, 100) .. " · " .. View.bounded(w.root_label, 95)
+		end
+		local status = if item.agent then View.agent_status(item.agent) elseif item.current then "Current" else item.tabs
+		targets[w.row_id] = w
+		table.insert(card, {
+			id = w.row_id, label = if status then View.bounded(name, 199) else nil,
+			text = status or View.bounded(name, 199),
+			tone = if item.agent then (if item.agent.state == "working" then "accent" elseif item.agent.state == "done" then "ok" else "warn")
+				elseif item.current then "accent" elseif item.observed then "ok" else nil,
+			actions = {
+				if item.observed then { id = "go", label = "Go to" } else { id = "open", label = "Open" },
+				{ id = "omp", label = "+ OMP" },
+			},
+		})
 	end
-	if #rows > shown then table.insert(lines, "+" .. tostring(#rows - shown) .. " more") end
-	if #rows == 0 then
-		table.insert(lines, if #widget_failures > 0 then "Workspaces unavailable" else "No workspaces")
-	end
-	if #widget_failures > 0 and #rows > 0 then table.insert(lines, "incomplete") end
-	local title = table.concat(lines, "\n")
-	if title ~= widget_title then
-		widget_title = title
-		tern.chrome.refresh()
-	end
+	local partial = #widget_failures > 0
+	local summary = if #items == 0 then (if partial then "Workspaces unavailable" else "No workspaces")
+		elseif #items > shown then "+" .. tostring(#items - shown) .. " more"
+		else tostring(#items) .. (if #items == 1 then " workspace" else " workspaces")
+	if partial and #items > 0 then summary ..= " · partial" end
+	table.insert(card, {
+		id = "list", text = summary, tone = if partial then "warn" else "muted",
+		actions = { { id = "all", label = "All workspaces" } },
+	})
+	widget_card, widget_targets = card, targets
+	widget_text = if attention == 0 then "dev" else "dev " .. (if attention <= 20 then utf8.char(0x245F + attention) else tostring(attention))
+	tern.chrome.refresh()
+	return items
 end
 
 local function first_content(tree, mine): number?
@@ -243,9 +286,10 @@ local function publish_presence(cx, force: boolean?)
 	local observation = WorkspaceSessions.observe(cx)
 	Store.set_presence(S, observation)
 	local payload = tern.json.encode(observation)
-	if payload ~= preview_presence_payload then
+	local focused = cx.session:focused()
+	if payload ~= preview_presence_payload or focused ~= preview_focus then
 		preview_presence_payload = payload
-		update_widget_preview()
+		update_widget_preview(focused)
 	end
 	local ok, panes = pcall(function() return cx.session:panes() end)
 	if ok then
@@ -270,7 +314,11 @@ local function publish_presence(cx, force: boolean?)
 end
 
 
--- Recover an existing native pane by session, including a pane parked by Hide.
+local function navigator_key(current): string
+	return "navigator:" .. tostring(current.host) .. ":" .. tostring(current.id)
+end
+
+-- A manually parked navigator can still be recovered on explicit show.
 open_navigator = function(cx, action: string?, value: string?, sidebar: boolean, focus: boolean, place: boolean?)
 	if not migrated then
 		migrated = true
@@ -284,7 +332,7 @@ open_navigator = function(cx, action: string?, value: string?, sidebar: boolean,
 	end
 	if sidebar and focus then tern.kv.set("sidebar", true) end
 	local current = cx.sessions:current()
-	local key = "navigator:" .. tostring(current.host) .. ":" .. tostring(current.id)
+	local key = navigator_key(current)
 	local cached = tern.kv.get(key)
 	local info = cached and cx.session:pane(cached)
 	if not info or info.block ~= KIND then
@@ -307,7 +355,7 @@ open_navigator = function(cx, action: string?, value: string?, sidebar: boolean,
 	end
 	if not anchor and not info then return nil end
 	local pane = info and info.pane
-	local target_cols = (pane and preferred_widths[pane]) or SIDEBAR_COLS
+	local target_cols = preferred_widths[key] or SIDEBAR_COLS
 	local placed = false
 	if pane then
 		local was_parked = info.parked
@@ -344,8 +392,11 @@ open_navigator = function(cx, action: string?, value: string?, sidebar: boolean,
 	end
 	if sidebar and placed then
 		width_serial += 1
-		preferred_widths[pane] = target_cols
-		width_requests[pane] = { tab = tab, dir = dir, request = tostring(width_serial), target = target_cols, seen = {} }
+		preferred_widths[key] = target_cols
+		width_requests[pane] = {
+			tab = tab, dir = dir, request = tostring(width_serial), target = target_cols,
+			fresh = info == nil, seen = {},
+		}
 		cx.session:event(pane, { ev = "action", act = "sidebar.measure", value = tostring(width_serial) })
 	end
 	return pane
@@ -357,19 +408,20 @@ local function set_surface(cx, panel: boolean, focus: boolean)
 	open_navigator(cx, nil, nil, not panel, focus, true)
 end
 
-local function park_navigators(cx)
+-- Parking keeps a live thumbnail in Tern's deck. Hide must remove the block like its X.
+local function close_navigators(cx, include_parked: boolean)
+	table.clear(sidebar_navigators)
 	for _, pane in cx.session:panes() do
-		if pane.block == KIND and not pane.parked then
-			local ok, why = cx.layout:park(pane.pane)
-			if not ok then cx:toast("error", "Could not hide dev", tostring(why)) end
+		if pane.block == KIND and (include_parked or not pane.parked) then
+			width_requests[pane.pane] = nil
+			cx.layout:close(pane.pane)
 		end
 	end
 end
 
 local function reconcile(cx)
 	if enabled() then
-		local current = cx.sessions:current()
-		local key = "navigator:" .. tostring(current.host) .. ":" .. tostring(current.id)
+		local key = navigator_key(cx.sessions:current())
 		local tracked = sidebar_navigators[key]
 		if tracked then
 			local info = cx.session:pane(tracked.pane)
@@ -381,8 +433,7 @@ local function reconcile(cx)
 				if (info and info.parked) or tab_exists then
 					-- Closing/parking the block means hide. A closed tab instead transfers the sidebar.
 					tern.kv.set("sidebar", false)
-					sidebar_navigators[key] = nil
-					park_navigators(cx)
+					close_navigators(cx, false)
 					tern.chrome.refresh()
 					return
 				end
@@ -390,7 +441,7 @@ local function reconcile(cx)
 		end
 		open_navigator(cx, nil, nil, true, false)
 	elseif tern.kv.get("surface") ~= "panel" then
-		park_navigators(cx)
+		close_navigators(cx, false)
 	end
 end
 
@@ -424,7 +475,8 @@ end
 
 local function hide(cx)
 	tern.kv.set("sidebar", false)
-	park_navigators(cx)
+	-- Explicit Hide also clears deck cards left by older versions. Passive focus must respect manual parking.
+	close_navigators(cx, true)
 end
 
 -- What "dev: Open" (and its key) shows: kv "surface", set on the plugin's settings block.
@@ -623,11 +675,14 @@ local function open_panel(cx)
 end
 
 local function toggle_sidebar(cx)
-	if enabled() then
+	-- X can close the block before the deferred focus reconciliation has run.
+	local tracked = sidebar_navigators[navigator_key(cx.sessions:current())]
+	if enabled() and (not tracked or cx.session:pane(tracked.pane)) then
 		hide(cx)
 	else
 		show(cx)
 	end
+	tern.chrome.refresh()
 end
 
 -- Startup and the explicit workspace command share one inventory reader. Widget rendering only reads
@@ -637,8 +692,8 @@ local function read_widget_inventory(cx, done)
 	local function finish(here)
 		widget_inventory, widget_failures = inventory, failures
 		Store.set_presence(S, WorkspaceSessions.observe(here))
-		update_widget_preview()
-		if done then done(inventory, failures, here) end
+		local items = update_widget_preview(here.session:focused())
+		if done then done(inventory, failures, here, items) end
 	end
 	DevCli.roots(nil, function(result, c)
 		local here = c or cx
@@ -664,7 +719,12 @@ local function read_widget_inventory(cx, done)
 						local path = Store.norm(w.path)
 						if path ~= "" and not seen[path] then
 							seen[path] = true
-							table.insert(inventory, w)
+							-- Do not recycle a row id when a new inventory replaces an open card.
+							widget_serial += 1
+							table.insert(inventory, {
+								name = w.name, path = w.path, root = root.path, root_label = root.alias or root.path,
+								row_id = "ws" .. tostring(widget_serial),
+							})
 						end
 					end
 				else
@@ -685,33 +745,8 @@ local function start_widget_preview(cx)
 end
 
 local function widget_menu(cx)
-	read_widget_inventory(cx, function(inventory, failures, here)
-		local observation = S.presence
-		local presence = Store.match_presence(inventory, observation)
-		local focused = here.session:focused()
-		local workspaces = {}
-		for _, w in inventory do
-			local entry = presence[Store.norm(w.path)]
-			local current = false
-			if entry then
-				for _, destination in entry.destinations do
-					if destination.pane == focused then current = true break end
-				end
-			end
-			table.insert(workspaces, {
-				label = w.name,
-				detail = w.path .. (if entry then " · " .. tostring(entry.count) .. " open tab(s)" else " · Not observed in this window"),
-				icon = "folder", current = current, observed = entry ~= nil, workspace = w,
-			})
-		end
-		table.sort(workspaces, function(a, b)
-			if a.current ~= b.current then return a.current end
-			if a.observed ~= b.observed then return a.observed end
-			local la, lb = string.lower(a.label), string.lower(b.label)
-			if la ~= lb then return la < lb end
-			return a.detail < b.detail
-		end)
-		if not observation.available then table.insert(failures, "Native workspace observation is unavailable.") end
+	read_widget_inventory(cx, function(inventory, failures, here, workspaces)
+		if not S.presence.available then table.insert(failures, "Native workspace observation is unavailable.") end
 		if #failures > 0 then
 			here:toast("warning", "Workspace list is incomplete", Redaction.text(table.concat(failures, "\n")))
 		end
@@ -733,15 +768,47 @@ local function widget_menu(cx)
 	end)
 end
 
+local starting = {}
+tern.on("widget_action", function(ev, cx)
+	if ev.widget ~= "dev" then return false end
+	if ev.row == "list" and ev.act == "all" then
+		widget_menu(cx)
+		return true
+	end
+	local w = widget_targets[ev.row]
+	if not w then
+		cx:toast("info", "Workspace list changed", "Choose the workspace again.")
+	elseif ev.act == "go" then
+		WorkspaceSessions.show_open(cx, w, { workspaces = widget_inventory })
+	elseif ev.act == "open" then
+		WorkspaceSessions.open(cx, w, { workspaces = widget_inventory })
+	elseif ev.act == "omp" then
+		if starting[w.path] then return true end
+		starting[w.path] = true
+		DevCli.start({ root = w.root, ws = w.name }, function(result, c)
+			starting[w.path] = nil
+			local here = c or cx
+			if result.ok then
+				here:toast("success", if result.value.reused then "OMP focused in HerdR" else "OMP started in HerdR", w.name)
+			else
+				here:toast("error", "Could not start OMP", result.error.message)
+			end
+		end)
+	else
+		return false
+	end
+	return true
+end)
+
 tern.command({ id = "menu", title = "dev: Workspaces", icon = "folder", run = widget_menu })
 tern.chrome.widget("dev", {
 	name = "dev",
-	description = "Click to toggle the sidebar; hover to preview workspaces. Choose dev: Workspaces to switch.",
+	description = "Click to toggle the sidebar. Hover to switch workspaces or start OMP.",
 	icon = "folder",
 	render = function(_pane)
 		return {
-			text = "dev", tone = if enabled() then "accent" else nil,
-			title = widget_title,
+			text = widget_text, tone = if widget_text ~= "dev" then "warn" elseif enabled() then "accent" else nil,
+			title = "Workspaces", card = widget_card,
 			command = "plugin." .. OWNER .. ".sidebar",
 		}
 	end,
@@ -870,11 +937,23 @@ tern.route.link(function(link, cx)
 	elseif kind == "sidebar.width" then
 		local pane, cols = tonumber(data.pane), tonumber(data.cols)
 		local pending = pane and width_requests[pane]
-		if pending and pending.request == data.request and cols and cols > 0 then
+		-- A new block can report its initial resize before it receives sidebar.measure.
+		-- Only moves have an old geometry that requires a matching measurement token.
+		local initial = pending and pending.fresh and not data.request and link.pane == pane
+		if pending and (initial or pending.request == data.request) then
 			local info = cx.session:pane(pane)
 			if not enabled() or not info or info.block ~= KIND or info.tab ~= pending.tab or info.parked
-				or cols == pending.target or pending.seen[cols] then
+				or cols == pending.target or (cols and (cols <= 0 or pending.seen[cols])) then
 				width_requests[pane] = nil
+			elseif not cols then
+				-- Tern can omit the initial resize after switching tabs. Move the divider
+				-- one cell once to get a real measurement, never the placeholder width.
+				if pending.fresh and not pending.probed and link.pane == pane then
+					pending.probed = true
+					if not cx.layout:resize(pane, if pending.dir == "right" then "left" else "right", 1) then
+						width_requests[pane] = nil
+					end
+				end
 			else
 				pending.seen[cols] = true
 				local delta = pending.target - cols
@@ -892,7 +971,10 @@ tern.route.link(function(link, cx)
 		elseif not pending and not data.request and pane and cols and cols > 0 then
 			local info = cx.session:pane(pane)
 			if enabled() and info and info.block == KIND and not info.parked then
-				preferred_widths[pane] = cols
+				-- Keep the measured width across close/reopen, not the transient pane id.
+				local key = navigator_key(cx.sessions:current())
+				local tracked = sidebar_navigators[key]
+				if tracked and tracked.pane == pane then preferred_widths[key] = cols end
 			end
 		end
 	elseif kind == "refresh" then
@@ -932,13 +1014,26 @@ local function check_focused(cx)
 	tern.chrome.refresh()
 end
 
-tern.on("focus", function(_, cx)
+for _, name in { "agent_state", "agent_finished" } do
+	tern.on(name, function(ev, cx)
+		WorkspaceSessions.agent_event(ev)
+		if ev.result and cx.session:focused() == ev.pane then WorkspaceSessions.seen(ev.pane) end
+		publish_presence(cx)
+	end)
+end
+
+tern.on("focus", function(ev, cx)
+	WorkspaceSessions.seen(ev.pane)
 	schedule()
 	check_focused(cx)
 end)
 
 for _, name in { "tab_created", "tab_closed", "pane_created", "pane_closed", "cwd", "title", "session_ended" } do
-	tern.on(name, function(_, cx)
+	tern.on(name, function(ev, cx)
+		if name == "pane_closed" then
+			width_requests[ev.pane] = nil
+			WorkspaceSessions.agent_event({ pane = ev.pane, result = "closed" })
+		end
 		schedule()
 		check_focused(cx)
 	end)
@@ -976,7 +1071,7 @@ tern.timer(POLL_MS, poll)
 -- Metadata-only recovery for changes whose events were not delivered to this window. Unchanged snapshots
 -- are not republished, and unavailable coverage never turns into a "closed" workspace.
 local function presence_poll(cx)
-	if cx and (enabled() or next(presence_targets) ~= nil) then publish_presence(cx) end
+	if cx and (widget_inventory or enabled() or next(presence_targets) ~= nil) then publish_presence(cx) end
 	tern.timer(2 * 1000, presence_poll)
 end
 tern.timer(2 * 1000, presence_poll)

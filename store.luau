@@ -6,6 +6,7 @@
 
 local Remedies = require("./remedies")
 local Store = {}
+Store.workspace_sorts = { activity = "Recent activity", name = "Name", created = "Newest created" }
 
 local snapshot
 local fail
@@ -33,6 +34,7 @@ export type Failure = {
 }
 
 function Store.new(env: Env)
+	local sort = tern.kv.get("workspace_sort")
 	return {
 		env = env,
 		dev = env.dev,
@@ -42,6 +44,7 @@ function Store.new(env: Env)
 		roots = {},
 		roots_error = nil,
 		workspaces = {},
+		workspace_sort = if Store.workspace_sorts[sort] then sort else "activity",
 		mirrors = {},
 		workspaces_stale = false,
 		mirrors_stale = false,
@@ -237,6 +240,14 @@ local function pane_place(pane): string?
 	return if place == "" then nil else place
 end
 
+-- Attention before work in progress, newest transition first even within one second.
+function Store.agent_before(a, b)
+	if not a or not b then return a ~= nil end
+	if (a.state == "working") ~= (b.state == "working") then return b.state == "working" end
+	if a.at ~= b.at then return (a.at or 0) > (b.at or 0) end
+	return (a.sequence or 0) > (b.sequence or 0)
+end
+
 -- Where the observed native window shows each workspace: one entry per workspace root (indexed by
 -- Store.norm(path)) that holds at least one live tab of a session on the snapshot's host. A tab counts once
 -- however many panes it splits into. The snapshot never covers other windows, so a workspace without an entry
@@ -277,6 +288,19 @@ function Store.match_presence(workspaces, observation)
 		local place = if tab then pane_place(pane) else nil
 		local root = if place then owning_root(roots, place) else nil
 		if root then
+			local entry = out[root]
+			if not entry then
+				entry = { count = 0, destinations = {}, attention = 0 }
+				out[root] = entry
+			end
+			local agent = pane.agent
+			if agent and pane.kind == "agent" then
+				if agent.state ~= "working" then entry.attention += 1 end
+				if Store.agent_before(agent, entry.agent) then
+					entry.agent = table.clone(agent)
+					entry.agent.pane, entry.agent.session = pane.pane, tab.session
+				end
+			end
 			local per = found[tab.id]
 			if per == nil then
 				per = {}
@@ -304,10 +328,6 @@ function Store.match_presence(workspaces, observation)
 		local tab_name = if type(tab.name) == "string" and tab.name ~= "" then tab.name elseif type(tab.title) == "string" and tab.title ~= "" then tab.title else "Tab " .. tostring(id)
 		for root, pane in found[id] do
 			local entry = out[root]
-			if entry == nil then
-				entry = { count = 0, destinations = {} }
-				out[root] = entry
-			end
 			entry.count += 1
 			table.insert(entry.destinations, {
 				session = session.id,
@@ -1726,6 +1746,24 @@ end
 -- Every click from either surface lands here as `act` plus an optional `value`.
 function Store.dispatch(s, cx, act: string, value: any)
 	local env = s.env
+	if act == "ws.sort" and s.screen == "home" then
+		if Store.workspace_sorts[value] then
+			s.workspace_sort, s.sort_open = value, nil
+			s.pages.home, s.cursor = 1, nil
+			tern.kv.set("workspace_sort", value)
+		else
+			s.sort_open = not s.sort_open
+		end
+		redraw(s, cx)
+		return
+	end
+	s.sort_open = nil
+	if act == "ws.more" and s.screen == "ws" then
+		s.workspace_more = not s.workspace_more
+		redraw(s, cx)
+		return
+	end
+	s.workspace_more = nil
 	if act == "refresh" then
 		Store.refresh(s, cx, true)
 		return
@@ -1773,7 +1811,8 @@ function Store.dispatch(s, cx, act: string, value: any)
 	elseif act == "presence" and value then
 		local w = Store.workspace(s, value)
 		if w then
-			env.effect(cx, "presence", { name = w.name, path = w.path })
+			local entry = Store.presence_for(s, w)
+			env.effect(cx, "presence", { name = w.name, path = w.path, agent_pane = entry and entry.agent and entry.agent.pane })
 		end
 		return
 	elseif act == "open" and value then
