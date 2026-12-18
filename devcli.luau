@@ -118,14 +118,15 @@ local function mise_shim(roots: { string }, exe: string): string?
 	return nil
 end
 
--- Explicit and PATH selection first; desktop launches without dev use the configured mise shim.
-function DevCli.binary(env: { [string]: string }?, cwd: string?): string
+-- Explicit and PATH selection first; desktop launches without dev use the configured mise shim. The second
+-- result is "path" when the executable came from PATH.
+function DevCli.binary(env: { [string]: string }?, cwd: string?): (string, string?)
 	local override = (env and env.DEV_TERN_BIN) or tern.getenv("DEV_TERN_BIN")
 	if override and override ~= "" then return override end
 	local windows = tern.runtime.os == "windows"
 	local exe = if windows then "dev.exe" else "dev"
 	local from_path = on_path(exe, env, cwd)
-	if from_path then return from_path end
+	if from_path then return from_path, "path" end
 	-- An explicitly initialized shell is authoritative, including a missing tool.
 	if env and ShellEnv.config().mode == "shell" then return "dev" end
 	local roots = mise_installs(windows)
@@ -142,6 +143,42 @@ function DevCli.binary(env: { [string]: string }?, cwd: string?): string
 	end
 	located = "dev"
 	return "dev"
+end
+
+-- A mise shim on PATH resolves the tool again on every launch, which costs more than dev itself on Windows.
+-- `mise which` answers once per directory and environment mode; the answer is kept for a few minutes and dropped
+-- when a launch fails. Any other selection, and a shim mise cannot resolve, runs as chosen.
+local SHIM_TTL_MS = 5 * 60 * 1000
+local shim_targets: { [string]: { exe: string, at: number } } = {}
+
+local function is_mise_shim(path: string, windows: boolean): boolean
+	local dir = string.lower((string.gsub(path, "\\", "/")))
+	if string.find(dir, "/mise/shims/", 1, true) then return true end
+	for _, installs in mise_installs(windows) do
+		local data_root = string.match(installs, "^(.*)/installs/?$")
+		if data_root and string.sub(dir, 1, #data_root + 7) == string.lower(data_root) .. "/shims/" then return true end
+	end
+	return false
+end
+
+function DevCli.executable(env: { [string]: string }, cwd: string?, done: (string) -> ())
+	local binary, source = DevCli.binary(env, cwd)
+	local windows = tern.runtime.os == "windows"
+	if source ~= "path" or not is_mise_shim(binary, windows) then return done(binary) end
+	local key = ShellEnv.config().mode .. "\0" .. (cwd or "")
+	local hit = shim_targets[key]
+	if hit and tern.now() - hit.at < SHIM_TTL_MS and exists(hit.exe) then return done(hit.exe) end
+	local mise = on_path(if windows then "mise.exe" else "mise", env, cwd)
+	if not mise then return done(binary) end
+	local ok = pcall(ShellEnv.run, { mise, "which", if windows then "dev.exe" else "dev" }, { cwd = cwd, timeout_ms = 5000, env = env }, function(result: ProcessResult)
+		local found = if result.status == 0 and not result.timed_out then string.match(result.stdout or "", "^%s*(.-)%s*$") else nil
+		if found and found ~= "" and not string.find(found, "[\r\n]") and exists(found) then
+			shim_targets[key] = { exe = found, at = tern.now() }
+			return done(found)
+		end
+		done(binary)
+	end)
+	if not ok then done(binary) end
 end
 
 -- Reading answers ---------------------------------------------------------------------------------------------
@@ -691,43 +728,47 @@ local function run(name: string, op: Op, input: { [string]: any }?, done: (Resul
 	end
 	ShellEnv.resolve(cwd or ".", function(env, env_error, env_cx)
 		if env_error then return finish({ ok = false, error = env_error }, env_cx) end
-		local argv = { DevCli.binary(env, cwd) }
-		context.executable = argv[1]
-		for _, a in op.argv(i) do table.insert(argv, a) end
-		table.insert(argv, "--json")
-		table.insert(argv, "--non-interactive")
-		if not op.unrooted and type(i.root) == "string" and i.root ~= "" then
-			table.insert(argv, "--root")
-			table.insert(argv, i.root)
-		end
-		if op.tail then
-			table.insert(argv, "--")
-			for _, a in op.tail(i) do table.insert(argv, a) end
-		end
-		local child_env = table.clone(env)
-		child_env.NO_COLOR, child_env.FORCE_COLOR = "1", "0"
-		local options: ProcessOptions = {
-			cwd = cwd, timeout_ms = if op.slow then SLOW_MS else READ_MS, env = child_env,
-		}
-		local ok, err = pcall(ShellEnv.run, argv, options, function(result: ProcessResult, cx: any)
-			local answer = DevCli.decode(result)
-			-- Doctor reports missing required tools with exit1, but its report is still a successful read.
-			if name == "doctor" and result.status == 1 and not result.timed_out then
-				local parsed, report = pcall(tern.json.decode, result.stdout)
-				if parsed and type(report) == "table" and report.status == "error" and type(report.root) == "table" and type(report.tools) == "table" then
-					answer = { ok = true, value = report }
+		DevCli.executable(env, cwd, function(executable)
+			local argv = { executable }
+			context.executable = argv[1]
+			for _, a in op.argv(i) do table.insert(argv, a) end
+			table.insert(argv, "--json")
+			table.insert(argv, "--non-interactive")
+			if not op.unrooted and type(i.root) == "string" and i.root ~= "" then
+				table.insert(argv, "--root")
+				table.insert(argv, i.root)
+			end
+			if op.tail then
+				table.insert(argv, "--")
+				for _, a in op.tail(i) do table.insert(argv, a) end
+			end
+			local child_env = table.clone(env)
+			child_env.NO_COLOR, child_env.FORCE_COLOR = "1", "0"
+			local options: ProcessOptions = {
+				cwd = cwd, timeout_ms = if op.slow then SLOW_MS else READ_MS, env = child_env,
+			}
+			local ok, err = pcall(ShellEnv.run, argv, options, function(result: ProcessResult, cx: any)
+				local answer = DevCli.decode(result)
+				if not answer.ok and answer.error.code == "ENOENT" then table.clear(shim_targets) end
+				-- Doctor reports missing required tools with exit1, but its report is still a successful read.
+				if name == "doctor" and result.status == 1 and not result.timed_out then
+					local parsed, report = pcall(tern.json.decode, result.stdout)
+					if parsed and type(report) == "table" and report.status == "error" and type(report.root) == "table" and type(report.tools) == "table" then
+						answer = { ok = true, value = report }
+					end
 				end
+				if answer.ok and op.read then
+					local value, warning = op.read(answer.value, i)
+					answer = if value == nil then failure("BAD_OUTPUT", "dev answered " .. name .. " in an unexpected shape.") else { ok = true, value = value, warning = warning }
+				end
+				finish(answer, cx)
+			end)
+			if not ok then
+				located = nil
+				table.clear(shim_targets)
+				finish(failure("SPAWN", "Tern could not start dev (" .. argv[1] .. ").", tostring(err)), env_cx)
 			end
-			if answer.ok and op.read then
-				local value, warning = op.read(answer.value, i)
-				answer = if value == nil then failure("BAD_OUTPUT", "dev answered " .. name .. " in an unexpected shape.") else { ok = true, value = value, warning = warning }
-			end
-			finish(answer, cx)
 		end)
-		if not ok then
-			located = nil
-			finish(failure("SPAWN", "Tern could not start dev (" .. argv[1] .. ").", tostring(err)), env_cx)
-		end
 	end)
 end
 

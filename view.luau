@@ -385,8 +385,10 @@ function View.agent_label(agent)
 	return agent.name .. " · " .. statuses[agent.state]
 end
 
+-- Agents first, then tabs without one ("Open in Tern"), then everything else; the activity sort keeps this order.
 local function group_of(entry)
-	if not entry or not entry.agent then return "other" end
+	if not entry then return "other" end
+	if not entry.agent then return "open" end
 	return if entry.attention > 0 then "attention" else "working"
 end
 
@@ -765,7 +767,7 @@ local function home(s)
 	end
 	if #p.rows > 0 then
 		local rows = {}
-		local labels = { attention = "Needs attention", working = "Working", other = "Other workspaces" }
+		local labels = { attention = "Needs attention", working = "Working", open = "Open in Tern", other = "Other workspaces" }
 		local last_group = nil
 		for _, w in p.rows do
 			local group = p.groups and group_of(Store.presence_for(s, w))

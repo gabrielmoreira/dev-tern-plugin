@@ -417,9 +417,10 @@
 	margin-bottom: 6px;
 }
 
-/* Paint the actual native sheet, not its layer region or modal backdrop. */
+/* Paint the actual native sheet, not its layer region or modal backdrop. Glass themes set --modal-fill to
+   transparent and Tern defines no --card, so the sheet takes the opaque popover base instead. */
 .sf-overlay[data-role='devcli.dialog'] .sf-ov-card {
-	background: var(--card);
+	background: var(--bg-6, var(--bg));
 	backdrop-filter: none;
 }
 

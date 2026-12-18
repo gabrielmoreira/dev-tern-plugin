@@ -107,8 +107,19 @@ test("hover actions target the displayed workspace even across roots and reorder
 	press(cx, card[2], "omp")
 	assert(input.root == "/widget-extra" and input.ws == "alpha", "OMP must not use the default root for a duplicate name")
 	input = nil
+	-- An unchanged reread (focus, poll, the picker) keeps the open card's rows.
+	menu(cx)
+	press(cx, card[2], "omp")
+	assert(input and input.ws == "alpha", "An unchanged inventory must keep the open card working")
+	input = nil
+	local workspaces = Dev.workspaces
+	local gamma = { name = "gamma", path = "/widget-extra/gamma" }
+	Dev.workspaces = function(i, done)
+		done({ ok = true, value = if i.root == "/widget-extra" then { beta, gamma } else { alpha, nested, closed } }, nil)
+	end
 	press(cx, card[5], "all")
-	assert(#cx.record.picks[3].items == 4, "All workspaces must reach the full picker")
+	Dev.workspaces = workspaces
+	assert(#cx.record.picks[4].items == 5, "All workspaces must reach the full picker")
 	press(cx, card[2], "omp")
 	Dev.start = start
 	assert(not input, "An old card must not start OMP against a replacement inventory")

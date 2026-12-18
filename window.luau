@@ -138,9 +138,15 @@ local function enabled(): boolean
 end
 
 local widget_inventory, widget_failures = nil, {}
-local widget_card, widget_targets = nil, {}
+-- Until the first read lands the card says so, instead of hovering over nothing.
+local widget_card, widget_targets = {
+	{ id = "list", text = "Loading workspaces…", tone = "muted", actions = { { id = "all", label = "All workspaces" } } },
+}, {}
 local widget_text = "dev"
 local widget_serial, preview_focus = 0, nil
+-- True while the card shows the inventory saved by an earlier window and the first read is still running.
+local widget_stale = false
+local INVENTORY_KEY = "widget_inventory"
 local PREVIEW_ROWS = 8
 
 -- Share the same ordering and destinations between the compact card and the full picker.
@@ -212,6 +218,7 @@ local function update_widget_preview(focused)
 		elseif #items > shown then "+" .. tostring(#items - shown) .. " more"
 		else tostring(#items) .. (if #items == 1 then " workspace" else " workspaces")
 	if partial and #items > 0 then summary ..= " · partial" end
+	if widget_stale and #items > 0 then summary ..= " · updating…" end
 	table.insert(card, {
 		id = "list", text = summary, tone = if partial then "warn" else "muted",
 		actions = { { id = "all", label = "All workspaces" } },
@@ -685,21 +692,64 @@ local function toggle_sidebar(cx)
 	tern.chrome.refresh()
 end
 
--- Startup and the explicit workspace command share one inventory reader. Widget rendering only reads
--- the formatted cache; native destinations are revalidated when a picker item is selected.
+-- Startup, focus, a minute poll and the explicit workspace command share one inventory reader. Widget
+-- rendering only reads the formatted cache; native destinations are revalidated when a picker item is selected.
+local INVENTORY_POLL_MS, INVENTORY_FOCUS_MS, INVENTORY_RETRY_MS = 60 * 1000, 20 * 1000, 10 * 1000
+local inventory_generation, inventory_busy, inventory_read_at, inventory_retry = 0, false, nil, false
+
+-- Paths and roots of an inventory: an unchanged read keeps the rows (and the ids an open card holds).
+local function inventory_signature(list): string
+	local parts = {}
+	for _, w in list do table.insert(parts, w.name .. "\0" .. Store.norm(w.path) .. "\0" .. Store.norm(w.root)) end
+	return table.concat(parts, "\n")
+end
+
 local function read_widget_inventory(cx, done)
-	local inventory, seen, failures = {}, {}, {}
-	local function finish(here)
-		widget_inventory, widget_failures = inventory, failures
-		Store.set_presence(S, WorkspaceSessions.observe(here))
+	inventory_generation += 1
+	local generation = inventory_generation
+	inventory_busy = true
+	local failures = {}
+	-- `lost` names the roots whose read failed (nil: every root); their last good rows are kept.
+	local function finish(here, inventory, lost)
+		local current = generation == inventory_generation
+		if current then
+			inventory_busy, inventory_read_at = false, tern.now()
+			if widget_inventory and (lost == nil or next(lost) ~= nil) then
+				local seen = {}
+				for _, w in inventory do seen[Store.norm(w.path)] = true end
+				for _, w in widget_inventory do
+					if (lost == nil or lost[Store.norm(w.root)]) and not seen[Store.norm(w.path)] then
+						table.insert(inventory, w)
+					end
+				end
+			end
+			if widget_inventory and inventory_signature(widget_inventory) == inventory_signature(inventory) then
+				inventory = widget_inventory
+			end
+			widget_inventory, widget_failures, widget_stale = inventory, failures, false
+			Store.set_presence(S, WorkspaceSessions.observe(here))
+			if #failures == 0 then
+				-- Saved for the next window's first render; the fields are what dev already lists.
+				local saved = {}
+				for _, w in inventory do table.insert(saved, { name = w.name, path = w.path, root = w.root, root_label = w.root_label }) end
+				pcall(tern.kv.set, INVENTORY_KEY, saved)
+			end
+		end
 		local items = update_widget_preview(here.session:focused())
+		if current and #failures > 0 and not inventory_retry then
+			inventory_retry = true
+			tern.timer(INVENTORY_RETRY_MS, function(c)
+				inventory_retry = false
+				if c and not inventory_busy then read_widget_inventory(c) end
+			end)
+		end
 		if done then done(inventory, failures, here, items) end
 	end
 	DevCli.roots(nil, function(result, c)
 		local here = c or cx
 		if not result.ok then
 			table.insert(failures, tostring(result.error.message))
-			finish(here)
+			finish(here, {}, nil)
 			return
 		end
 		local roots, known = {}, {}
@@ -710,42 +760,87 @@ local function read_widget_inventory(cx, done)
 				table.insert(roots, root)
 			end
 		end
-		local function read_root(index, current)
-			local root = roots[index]
-			if not root then finish(current) return end
+		-- The active root leads; every root is read at once so the slowest root sets the wait, not their sum.
+		table.sort(roots, function(a, b)
+			if (a.isActive == true) ~= (b.isActive == true) then return a.isActive == true end
+			return (a.isDefault == true) and not (b.isDefault == true)
+		end)
+		if #roots == 0 then finish(here, {}, {}) return end
+		local lists, pending, lost = {}, #roots, {}
+		for index, root in roots do
 			DevCli.workspaces({ root = root.path }, function(list, next_cx)
 				if list.ok then
-					for _, w in list.value do
+					lists[index] = list.value
+				else
+					lost[Store.norm(root.path)] = true
+					table.insert(failures, root.path .. ": " .. tostring(list.error.message))
+				end
+				pending -= 1
+				if pending > 0 then return end
+				local inventory, seen = {}, {}
+				for i, r in roots do
+					for _, w in lists[i] or {} do
 						local path = Store.norm(w.path)
 						if path ~= "" and not seen[path] then
 							seen[path] = true
 							-- Do not recycle a row id when a new inventory replaces an open card.
 							widget_serial += 1
 							table.insert(inventory, {
-								name = w.name, path = w.path, root = root.path, root_label = root.alias or root.path,
+								name = w.name, path = w.path, root = r.path, root_label = r.alias or r.path,
 								row_id = "ws" .. tostring(widget_serial),
 							})
 						end
 					end
-				else
-					table.insert(failures, root.path .. ": " .. tostring(list.error.message))
 				end
-				read_root(index + 1, next_cx or current)
+				finish(next_cx or here, inventory, lost)
 			end)
 		end
-		read_root(1, here)
 	end)
 end
 
-local preview_started = false
-local function start_widget_preview(cx)
-	if preview_started then return end
-	preview_started = true
+-- Rereads the hover inventory when it is old enough; a read already running is not duplicated.
+local function refresh_widget_inventory(cx, max_age_ms: number)
+	if not cx or inventory_busy then return end
+	if inventory_read_at and tern.now() - inventory_read_at < max_age_ms then return end
 	read_widget_inventory(cx)
+end
+
+-- Draws the inventory an earlier window saved at once, then refreshes it without blocking the card.
+local function start_widget_preview(cx)
+	if not widget_inventory and cx then
+		local ok, saved = pcall(tern.kv.get, INVENTORY_KEY)
+		local list = {}
+		for _, w in if ok and type(saved) == "table" then saved else {} do
+			if type(w) == "table" and type(w.name) == "string" and type(w.path) == "string" and type(w.root) == "string" then
+				widget_serial += 1
+				table.insert(list, {
+					name = w.name, path = w.path, root = w.root,
+					root_label = if type(w.root_label) == "string" then w.root_label else w.root,
+					row_id = "ws" .. tostring(widget_serial),
+				})
+			end
+		end
+		if #list > 0 then
+			widget_inventory, widget_stale = list, true
+			Store.set_presence(S, WorkspaceSessions.observe(cx))
+			update_widget_preview(cx.session:focused())
+		end
+	end
+	refresh_widget_inventory(cx, math.huge)
 end
 
 local function widget_menu(cx)
 	read_widget_inventory(cx, function(inventory, failures, here, workspaces)
+		workspaces = workspaces or {}
+		if #workspaces == 0 then
+			-- Tern refuses an empty picker; say why the list is empty instead.
+			if #failures > 0 then
+				here:toast("warning", "Workspaces unavailable", Redaction.text(table.concat(failures, "\n")))
+			else
+				here:toast("info", "No workspaces", "Create one with New in the dev sidebar.")
+			end
+			return
+		end
 		if not S.presence.available then table.insert(failures, "Native workspace observation is unavailable.") end
 		if #failures > 0 then
 			here:toast("warning", "Workspace list is incomplete", Redaction.text(table.concat(failures, "\n")))
@@ -1026,6 +1121,7 @@ tern.on("focus", function(ev, cx)
 	WorkspaceSessions.seen(ev.pane)
 	schedule()
 	check_focused(cx)
+	refresh_widget_inventory(cx, INVENTORY_FOCUS_MS)
 end)
 
 for _, name in { "tab_created", "tab_closed", "pane_created", "pane_closed", "cwd", "title", "session_ended" } do
@@ -1064,6 +1160,7 @@ local function poll(cx)
 	if cx and enabled() and next(owned(cx)) ~= nil then
 		Store.refresh(S, cx)
 	end
+	refresh_widget_inventory(cx, INVENTORY_POLL_MS - 1000)
 	tern.timer(POLL_MS, poll)
 end
 tern.timer(POLL_MS, poll)
