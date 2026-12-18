@@ -147,6 +147,8 @@ local widget_serial, preview_focus = 0, nil
 -- True while the card shows the inventory saved by an earlier window and the first read is still running.
 local widget_stale = false
 local INVENTORY_KEY = "widget_inventory"
+-- kv.json is shared by every window; the minute poll writes it only when the inventory changed.
+local saved_signature: string? = nil
 local PREVIEW_ROWS = 8
 
 -- Share the same ordering and destinations between the compact card and the full picker.
@@ -728,11 +730,12 @@ local function read_widget_inventory(cx, done)
 			end
 			widget_inventory, widget_failures, widget_stale = inventory, failures, false
 			Store.set_presence(S, WorkspaceSessions.observe(here))
-			if #failures == 0 then
+			local signature = inventory_signature(inventory)
+			if #failures == 0 and signature ~= saved_signature then
 				-- Saved for the next window's first render; the fields are what dev already lists.
 				local saved = {}
 				for _, w in inventory do table.insert(saved, { name = w.name, path = w.path, root = w.root, root_label = w.root_label }) end
-				pcall(tern.kv.set, INVENTORY_KEY, saved)
+				if pcall(tern.kv.set, INVENTORY_KEY, saved) then saved_signature = signature end
 			end
 		end
 		local items = update_widget_preview(here.session:focused())
@@ -822,6 +825,7 @@ local function start_widget_preview(cx)
 		end
 		if #list > 0 then
 			widget_inventory, widget_stale = list, true
+			saved_signature = inventory_signature(list)
 			Store.set_presence(S, WorkspaceSessions.observe(cx))
 			update_widget_preview(cx.session:focused())
 		end
