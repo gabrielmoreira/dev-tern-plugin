@@ -1179,9 +1179,11 @@ tern.route.link(function(link, cx)
 		-- Only moves have an old geometry that requires a matching measurement token.
 		local initial = pending and pending.fresh and not data.request and link.pane == pane
 		local answers = pending and (initial or pending.request == data.request)
-		-- A stray report during a pending measurement can predate a resize already issued; learning from it
-		-- would misjudge the tab width, so only answers and plain divider drags count.
-		if pane and cols and cols > 0 and (answers or (not pending and not data.request)) then
+		-- A stray report during a pending measurement, or an answer repeating a width already seen, predates a
+		-- resize already issued; learning from it would misjudge the tab width, so only fresh answers and plain
+		-- divider drags count.
+		local fresh_answer = answers and not (cols and pending.seen[cols])
+		if pane and cols and cols > 0 and (fresh_answer or (not pending and not data.request)) then
 			learn_tab_cols(cx, pane, cols)
 		end
 		if answers then
