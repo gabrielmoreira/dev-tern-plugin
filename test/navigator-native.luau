@@ -298,3 +298,52 @@ focus(tab_closed)
 assert(next(tab_closed.native_panes) ~= nil and Shim.kv.sidebar == true,
 	"Closing a whole tab must keep the enabled sidebar following the remaining tab")
 print("native close and park remain hidden; closing a tab retains sidebar following")
+
+-- Following a tab must not show the half-width split a move creates: the sidebar takes its width in the
+-- same call as the move, before any measurement round trip (which Tern paints in between).
+local follow = Shim.window_cx()
+Shim.cx = follow
+Shim.kv.sidebar, Shim.kv.surface, Shim.kv.sidebar_side = false, nil, nil
+local TOTAL = 200
+local function sidebar_pane() return next(follow.native_panes) end
+-- Its own session: earlier scenarios leave a chosen width remembered for session 1.
+follow.sessions.current = function() return { id = 3, host = 0, name = "Follow" } end
+follow.session.tabs = function() return { { id = follow.tab or 7, session = 3 } } end
+follow.session.layout = function(_, tab)
+	local pane = sidebar_pane()
+	local entry = pane and follow.native_panes[pane]
+	if not entry or entry.info.tab ~= tab then return { root = { pane = 1 } } end
+	local cols = (entry.state and entry.state.cols) or 80
+	return { root = { split = "right", ratio = 1 - cols / TOTAL, { pane = 1 }, { pane = pane } } }
+end
+local follow_log = {}
+local follow_event = follow.session.event
+follow.session.event = function(self, pane, ev)
+	if ev.act == "sidebar.measure" then table.insert(follow_log, "measure") end
+	follow_event(self, pane, ev)
+end
+follow.layout.resize = function(_, pane, _, cells)
+	local entry = follow.native_panes[pane]
+	table.insert(follow_log, "resize " .. tostring(cells))
+	panel.resize(entry.state, entry.state.cols + cells, 30, entry.cx)
+	return true
+end
+Shim.commands.sidebar.run(follow)
+Shim.settle()
+local follow_entry = follow.native_panes[sidebar_pane()]
+assert(follow_entry.state.cols == 46, "The sidebar starts at 46 columns")
+local plain_move = follow.layout.move
+follow.layout.move = function(self, pane, target, dir, opts)
+	local ok = plain_move(self, pane, target, dir, opts)
+	table.insert(follow_log, "move")
+	-- A move splits its target in half.
+	panel.resize(follow_entry.state, TOTAL / 2, 30, follow_entry.cx)
+	return ok
+end
+table.clear(follow_log)
+follow.tab = 8
+focus(follow)
+assert(follow_log[1] == "move" and follow_log[2] == "resize -54",
+	"The sidebar must shrink to its width in the same call as the move, got " .. table.concat(follow_log, ", "))
+assert(follow_entry.state.cols == 46, "Following a tab keeps 46 columns")
+print("following a tab never shows the half-width split")

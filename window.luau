@@ -294,6 +294,29 @@ local function edge_content(tree, mine, side, lo: number, hi: number)
 	return a, ae, own
 end
 
+-- Share of its tab's width a pane holds, from the split ratios on the way to it; nil when it is not there.
+local function width_share(tree, pane: number): number?
+	if not tree then return nil end
+	if tree.pane then return if tree.pane == pane then 1 else nil end
+	local ratio = tonumber(tree.ratio) or 0.5
+	for i, child in { tree[1], tree[2] } do
+		local share = width_share(child, pane)
+		if share then
+			return if tree.split == "right" then share * (if i == 1 then ratio else 1 - ratio) else share
+		end
+	end
+	return nil
+end
+
+-- Columns across a whole tab, learned from each measured sidebar width; tabs in a window share it.
+local tab_cols: number? = nil
+local function learn_tab_cols(cx, pane: number, cols: number)
+	local tab = cx.session:tab_of(pane)
+	local layout = tab and cx.session:layout(tab)
+	local share = layout and width_share(layout.root, pane)
+	if share and share > 0 and share < 1 then tab_cols = cols / share end
+end
+
 -- The workspace holding the focused pane, so its row can be highlighted.
 local function track_active(cx)
 	local focused = cx.session:focused()
@@ -397,9 +420,32 @@ open_navigator = function(cx, action: string?, value: string?, sidebar: boolean,
 		local wrong_edge = sidebar and own_edge and content_edge
 			and (if dir == "right" then own_edge < content_edge - 0.000001 else own_edge > content_edge + 0.000001)
 		if anchor and ((place and not info.floating) or was_parked or cx.session:tab_of(pane) ~= tab or wrong_edge) then
+			-- A move splits its target in half. Size it in the same call, or Tern paints the half-width split
+			-- before the measured resize below shrinks it (seen as an opening animation on every tab switch).
 			if not cx.layout:move(pane, anchor, dir, { focus = focus }) then
 				cx:toast("error", "Could not move dev to this tab")
 				return nil
+			end
+			if sidebar and tab_cols then
+				-- Right after a move Tern converts cells against the old geometry, so one resize can overshoot.
+				-- Read the share back and correct with the observed rate; nothing paints until the call returns.
+				local grow = if dir == "right" then "left" else "right"
+				local want = target_cols / tab_cols
+				local per_cell = 1 / tab_cols
+				local function share(): number?
+					local now = cx.session:layout(tab)
+					return now and width_share(now.root, pane)
+				end
+				-- The rate drifts between steps (seen: six to seven resizes to settle); stop when it lands or stalls.
+				for _ = 1, 12 do
+					local before = share()
+					if not before then break end
+					local cells = math.floor((want - before) / per_cell + 0.5)
+					if cells == 0 or not cx.layout:resize(pane, grow, cells) then break end
+					local after = share()
+					if not after or after == before then break end
+					per_cell = (after - before) / cells
+				end
 			end
 			placed = true
 		end
@@ -1132,7 +1178,13 @@ tern.route.link(function(link, cx)
 		-- A new block can report its initial resize before it receives sidebar.measure.
 		-- Only moves have an old geometry that requires a matching measurement token.
 		local initial = pending and pending.fresh and not data.request and link.pane == pane
-		if pending and (initial or pending.request == data.request) then
+		local answers = pending and (initial or pending.request == data.request)
+		-- A stray report during a pending measurement can predate a resize already issued; learning from it
+		-- would misjudge the tab width, so only answers and plain divider drags count.
+		if pane and cols and cols > 0 and (answers or (not pending and not data.request)) then
+			learn_tab_cols(cx, pane, cols)
+		end
+		if answers then
 			local info = cx.session:pane(pane)
 			if not enabled() or not info or info.block ~= KIND or info.tab ~= pending.tab or info.parked
 				or cols == pending.target or (cols and (cols <= 0 or pending.seen[cols])) then
