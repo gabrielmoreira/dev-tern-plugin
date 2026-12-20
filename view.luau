@@ -358,18 +358,26 @@ local function timestamp(value): number?
 	return days * 86400 + h * 3600 + minute * 60 + second - offset
 end
 
-local function elapsed(then_at, show_seconds): string
+local function age(value): string?
+	local then_at = timestamp(value)
+	if not then_at then return nil end
 	local seconds = math.max(0, os.time() - then_at)
-	if show_seconds and seconds < 60 then return tostring(seconds) .. "s" end
 	if seconds < 3600 then return tostring(math.floor(seconds / 60)) .. "m" end
 	if seconds < 86400 then return tostring(math.floor(seconds / 3600)) .. "h" end
 	if seconds < 604800 then return tostring(math.floor(seconds / 86400)) .. "d" end
 	return tostring(math.floor(seconds / 604800)) .. "w"
 end
 
-local function age(value): string?
-	local then_at = timestamp(value)
-	return if then_at then elapsed(then_at, false) else nil
+-- Time an agent has been in its current state: exact minutes, then hours and days rounded to the nearest and
+-- marked `~`. Nil when the window did not see the state begin.
+function View.agent_age(at: number?): string?
+	if not at then return nil end
+	local seconds = math.max(0, os.time() - at)
+	if seconds < 60 then return "<1m" end
+	if seconds < 3600 then return tostring(math.floor(seconds / 60)) .. "m" end
+	local hours = math.floor(seconds / 3600 + 0.5)
+	if hours < 24 then return "~" .. tostring(hours) .. "h" end
+	return "~" .. tostring(math.floor(seconds / 86400 + 0.5)) .. "d"
 end
 
 local statuses = {
@@ -595,7 +603,7 @@ local function workspace_row(s, w)
 			elseif agent.state == "failed" then "error" else "warning"
 		local right = {}
 		if agent.at then
-			table.insert(right, with(ui.text(ui.span(elapsed(agent.at, true) .. " ago", "muted")), { role = role("ws-age") }))
+			table.insert(right, with(ui.text(ui.span(View.agent_age(agent.at) .. " ago", "muted")), { role = role("ws-age") }))
 		end
 		table.insert(right, with(button("Go to", act("presence", w.name), {
 			variant = "quiet", icon = "open", key = "presence:" .. w.name, title = presence_text(s, w),

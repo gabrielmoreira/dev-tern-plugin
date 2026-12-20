@@ -296,10 +296,11 @@ function Store.match_presence(workspaces, observation)
 			local agent = pane.agent
 			if agent and pane.kind == "agent" then
 				if agent.state ~= "working" then entry.attention += 1 end
-				if Store.agent_before(agent, entry.agent) then
-					entry.agent = table.clone(agent)
-					entry.agent.pane, entry.agent.session = pane.pane, tab.session
-				end
+				local copy = table.clone(agent)
+				copy.pane, copy.session = pane.pane, tab.session
+				entry.agents = entry.agents or {}
+				table.insert(entry.agents, copy)
+				if Store.agent_before(agent, entry.agent) then entry.agent = copy end
 			end
 			local per = found[tab.id]
 			if per == nil then

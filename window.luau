@@ -8,6 +8,7 @@ local DevCli = require("./devcli")
 local ShellEnv = require("./shellenv")
 local Redaction = require("./redaction")
 local WorkspaceSessions = require("./workspace_sessions")
+local Popup = require("./popup")
 
 local OWNER = tern.plugin.id
 local PANEL_RATIO = 0.24
@@ -18,10 +19,18 @@ local width_serial = 0
 local sidebar_navigators = {}
 local POLL_MS = 60 * 1000
 local KIND = OWNER .. ".panel"
+-- Share of the frame a floating dev block takes at a glance (width, height); focusing it still grows it.
+local FLOAT_SIZE = { 0.42, 0.85 }
 
 local pending_reconcile = false
 
 local migrated = false
+
+-- What "dev: Open" shows: kv "surface", set on the plugin's settings block.
+local function surface(): string
+	local value = tern.kv.get("surface")
+	return if value == "panel" or value == "floating" then value else "sidebar"
+end
 
 -- Native block identity is explicit; titles are presentation, not ownership.
 local function owned(cx): { [number]: boolean }
@@ -124,7 +133,7 @@ local function effect(cx, kind: string, data)
 	elseif kind == "describe" then
 		describe(cx, data)
 	elseif kind == "settings" then
-		open_navigator(cx, "settings", nil, tern.kv.get("surface") ~= "panel", true)
+		open_navigator(cx, "settings", nil, surface() == "sidebar", true)
 	elseif kind == "refresh" then
 		-- This store reloads itself; open panel blocks follow the stamp (see host.luau poll).
 		tern.kv.set("changed", tern.now())
@@ -231,6 +240,18 @@ local function update_widget_preview(focused)
 	return items
 end
 
+-- The companion's popup (popup.luau) is open from a widget click until the companion reports it closed.
+local popup_open, popup_targets = false, {}
+local function write_popup(cx): boolean
+	local model, targets = Popup.model(widget_inventory, S.presence, cx.session:focused(), S.workspace_sort,
+		#widget_failures > 0, widget_stale)
+	popup_targets = targets
+	return Popup.write(model)
+end
+local function refresh_popup(cx)
+	if popup_open and write_popup(cx) then cx:action("plugin." .. Popup.COMPANION .. ".refresh") end
+end
+
 local function first_content(tree, mine): number?
 	if not tree then
 		return nil
@@ -299,6 +320,7 @@ local function publish_presence(cx, force: boolean?)
 	if payload ~= preview_presence_payload or focused ~= preview_focus then
 		preview_presence_payload = payload
 		update_widget_preview(focused)
+		refresh_popup(cx)
 	end
 	local ok, panes = pcall(function() return cx.session:panes() end)
 	if ok then
@@ -374,7 +396,7 @@ open_navigator = function(cx, action: string?, value: string?, sidebar: boolean,
 		end
 		local wrong_edge = sidebar and own_edge and content_edge
 			and (if dir == "right" then own_edge < content_edge - 0.000001 else own_edge > content_edge + 0.000001)
-		if anchor and (place or was_parked or cx.session:tab_of(pane) ~= tab or wrong_edge) then
+		if anchor and ((place and not info.floating) or was_parked or cx.session:tab_of(pane) ~= tab or wrong_edge) then
 			if not cx.layout:move(pane, anchor, dir, { focus = focus }) then
 				cx:toast("error", "Could not move dev to this tab")
 				return nil
@@ -411,10 +433,20 @@ open_navigator = function(cx, action: string?, value: string?, sidebar: boolean,
 	return pane
 end
 
-local function set_surface(cx, panel: boolean, focus: boolean)
-	tern.kv.set("surface", if panel then "panel" else "sidebar")
-	tern.kv.set("sidebar", not panel)
-	open_navigator(cx, nil, nil, not panel, focus, true)
+local function set_surface(cx, value: string, focus: boolean)
+	tern.kv.set("surface", value)
+	tern.kv.set("sidebar", value == "sidebar")
+	if value ~= "floating" then
+		for _, pane in cx.session:panes() do
+			if pane.block == KIND and pane.floating then cx.layout:dock(pane.pane) end
+		end
+	end
+	local pane = open_navigator(cx, nil, nil, value == "sidebar", focus, true)
+	local info = pane and value == "floating" and cx.session:pane(pane)
+	if info and not info.floating then
+		local ok, why = cx.layout:float(pane, nil, nil, { focus = focus, size = FLOAT_SIZE })
+		if not ok then cx:toast("error", "Could not float dev", tostring(why)) end
+	end
 end
 
 -- Parking keeps a live thumbnail in Tern's deck. Hide must remove the block like its X.
@@ -449,7 +481,7 @@ local function reconcile(cx)
 			end
 		end
 		open_navigator(cx, nil, nil, true, false)
-	elseif tern.kv.get("surface") ~= "panel" then
+	elseif surface() == "sidebar" then
 		close_navigators(cx, false)
 	end
 end
@@ -476,7 +508,7 @@ local function schedule()
 end
 
 local function show(cx)
-	set_surface(cx, false, true)
+	set_surface(cx, "sidebar", true)
 	if S.loaded_at == nil and not S.loading then
 		Store.refresh(S, cx)
 	end
@@ -488,13 +520,8 @@ local function hide(cx)
 	close_navigators(cx, true)
 end
 
--- What "dev: Open" (and its key) shows: kv "surface", set on the plugin's settings block.
-local function surface(): string
-	return if tern.kv.get("surface") == "panel" then "panel" else "sidebar"
-end
-
 local function open_workspace(cx, name: string)
-	local sidebar = surface() ~= "panel"
+	local sidebar = surface() == "sidebar"
 	if sidebar then tern.kv.set("sidebar", true) end
 	open_navigator(cx, "ws", name, sidebar, true)
 end
@@ -649,7 +676,7 @@ tern.command({
 	title = "dev: Search mirrors",
 	icon = "search",
 	run = function(cx)
-		open_navigator(cx, "search", nil, surface() ~= "panel", true)
+		open_navigator(cx, "search", nil, surface() == "sidebar", true)
 	end,
 })
 
@@ -680,7 +707,7 @@ tern.command({
 -- The status line carries no dev segment: the widget in the bar is the only dev entry point.
 
 local function open_panel(cx)
-	set_surface(cx, true, true)
+	set_surface(cx, "panel", true)
 end
 
 local function toggle_sidebar(cx)
@@ -692,6 +719,19 @@ local function toggle_sidebar(cx)
 		show(cx)
 	end
 	tern.chrome.refresh()
+end
+
+-- What "dev: Open" and a widget click in Open mode show: the chosen surface. The popup's Open dev only shows.
+local function open_dev(cx, only_show: boolean?)
+	local value = surface()
+	if value ~= "sidebar" then
+		set_surface(cx, value, true)
+	elseif only_show then
+		show(cx)
+		tern.chrome.refresh()
+	else
+		toggle_sidebar(cx)
+	end
 end
 
 -- Startup, focus, a minute poll and the explicit workspace command share one inventory reader. Widget
@@ -734,11 +774,14 @@ local function read_widget_inventory(cx, done)
 			if #failures == 0 and signature ~= saved_signature then
 				-- Saved for the next window's first render; the fields are what dev already lists.
 				local saved = {}
-				for _, w in inventory do table.insert(saved, { name = w.name, path = w.path, root = w.root, root_label = w.root_label }) end
+				for _, w in inventory do
+					table.insert(saved, { name = w.name, path = w.path, root = w.root, root_label = w.root_label, createdAt = w.createdAt })
+				end
 				if pcall(tern.kv.set, INVENTORY_KEY, saved) then saved_signature = signature end
 			end
 		end
 		local items = update_widget_preview(here.session:focused())
+		refresh_popup(here)
 		if current and #failures > 0 and not inventory_retry then
 			inventory_retry = true
 			tern.timer(INVENTORY_RETRY_MS, function(c)
@@ -789,7 +832,7 @@ local function read_widget_inventory(cx, done)
 							-- Do not recycle a row id when a new inventory replaces an open card.
 							widget_serial += 1
 							table.insert(inventory, {
-								name = w.name, path = w.path, root = r.path, root_label = r.alias or r.path,
+								name = w.name, path = w.path, root = r.path, root_label = r.alias or r.path, createdAt = w.createdAt,
 								row_id = "ws" .. tostring(widget_serial),
 							})
 						end
@@ -819,6 +862,7 @@ local function start_widget_preview(cx)
 				table.insert(list, {
 					name = w.name, path = w.path, root = w.root,
 					root_label = if type(w.root_label) == "string" then w.root_label else w.root,
+					createdAt = if type(w.createdAt) == "string" then w.createdAt else nil,
 					row_id = "ws" .. tostring(widget_serial),
 				})
 			end
@@ -868,6 +912,20 @@ local function widget_menu(cx)
 end
 
 local starting = {}
+local function start_omp(cx, w)
+	if starting[w.path] then return end
+	starting[w.path] = true
+	DevCli.start({ root = w.root, ws = w.name }, function(result, c)
+		starting[w.path] = nil
+		local here = c or cx
+		if result.ok then
+			here:toast("success", if result.value.reused then "OMP focused in HerdR" else "OMP started in HerdR", w.name)
+		else
+			here:toast("error", "Could not start OMP", result.error.message)
+		end
+	end)
+end
+
 tern.on("widget_action", function(ev, cx)
 	if ev.widget ~= "dev" then return false end
 	if ev.row == "list" and ev.act == "all" then
@@ -882,33 +940,74 @@ tern.on("widget_action", function(ev, cx)
 	elseif ev.act == "open" then
 		WorkspaceSessions.open(cx, w, { workspaces = widget_inventory })
 	elseif ev.act == "omp" then
-		if starting[w.path] then return true end
-		starting[w.path] = true
-		DevCli.start({ root = w.root, ws = w.name }, function(result, c)
-			starting[w.path] = nil
-			local here = c or cx
-			if result.ok then
-				here:toast("success", if result.value.reused then "OMP focused in HerdR" else "OMP started in HerdR", w.name)
-			else
-				here:toast("error", "Could not start OMP", result.error.message)
-			end
-		end)
+		start_omp(cx, w)
 	else
 		return false
 	end
 	return true
 end)
 
+-- A widget click shows the companion's popup, unless the settings choose Open or the companion is not installed.
+local function widget_click(cx)
+	if tern.kv.get("widget_click") == "open" or not Popup.available() then
+		open_dev(cx)
+		return
+	end
+	start_widget_preview(cx)
+	Store.set_presence(S, WorkspaceSessions.observe(cx))
+	if not write_popup(cx) then
+		open_dev(cx)
+		return
+	end
+	popup_open = true
+	cx:action("plugin." .. Popup.COMPANION .. ".toggle")
+end
+
+-- The companion's choice (Popup.take_request); every action runs here, where the data lives.
+local function popup_request(cx)
+	local request = Popup.take_request()
+	if not request then return end
+	local act, id = request.act, request.id
+	if act == "sort" then
+		if Store.workspace_sorts[id] then
+			S.workspace_sort = id
+			tern.kv.set("workspace_sort", id)
+			tern.kv.set("changed", tern.now())
+			refresh_popup(cx)
+		end
+		return
+	end
+	popup_open = false
+	if act == "panel" then
+		open_dev(cx, true)
+	elseif act == "all" then
+		widget_menu(cx)
+	elseif act == "go" or act == "agent" or act == "open" or act == "omp" then
+		local w = popup_targets[id]
+		if not w then
+			cx:toast("info", "Workspace list changed", "Choose the workspace again.")
+		elseif act == "open" then
+			WorkspaceSessions.open(cx, w, { workspaces = widget_inventory })
+		elseif act == "omp" then
+			start_omp(cx, w)
+		else
+			WorkspaceSessions.show_open(cx, w, { workspaces = widget_inventory })
+		end
+	end
+end
+
 tern.command({ id = "menu", title = "dev: Workspaces", icon = "folder", run = widget_menu })
+tern.command({ id = "widget", title = "dev: Workspaces popup", icon = "layers", run = widget_click })
+tern.command({ id = "popover_request", title = "dev: Apply popup choice", icon = "layers", run = popup_request })
 tern.chrome.widget("dev", {
 	name = "dev",
-	description = "Click to toggle the sidebar. Hover to switch workspaces or start OMP.",
+	description = "Click for the workspaces popup, or dev itself (see dev settings). Hover to switch workspaces or start OMP.",
 	icon = "folder",
 	render = function(_pane)
 		return {
 			text = widget_text, tone = if widget_text ~= "dev" then "warn" elseif enabled() then "accent" else nil,
 			title = "Workspaces", card = widget_card,
-			command = "plugin." .. OWNER .. ".sidebar",
+			command = "plugin." .. OWNER .. ".widget",
 		}
 	end,
 })
@@ -918,13 +1017,7 @@ tern.command({
 	title = "dev: Open",
 	icon = "folder",
 	keys = { "ctrl+alt+shift+d" },
-	run = function(cx)
-		if surface() == "panel" then
-			open_panel(cx)
-		else
-			toggle_sidebar(cx)
-		end
-	end,
+	run = open_dev,
 })
 
 tern.command({ id = "sidebar", title = "dev: Toggle sidebar", icon = "sidebar", run = toggle_sidebar })
@@ -996,7 +1089,7 @@ tern.command({
 	title = "dev: New workspace",
 	icon = "folder-plus",
 	run = function(cx)
-		open_navigator(cx, "create", nil, surface() ~= "panel", true)
+		open_navigator(cx, "create", nil, surface() == "sidebar", true)
 	end,
 })
 
@@ -1094,10 +1187,10 @@ tern.route.link(function(link, cx)
 			open_workspace(cx, workspace.name)
 		end
 	elseif kind == "surface" then
-		set_surface(cx, data.value == "panel", false)
+		set_surface(cx, if data.value == "panel" or data.value == "floating" then data.value else "sidebar", false)
 	elseif kind == "sidebar.side" and (data.value == "left" or data.value == "right") then
 		tern.kv.set("sidebar_side", data.value)
-		if enabled() then set_surface(cx, false, false) end
+		if enabled() then set_surface(cx, "sidebar", false) end
 	else
 		effect(cx, kind, data)
 	end

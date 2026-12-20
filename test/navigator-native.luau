@@ -39,6 +39,32 @@ for _ = 1, 3 do
 	assert(#panel.view(state, cx).layer.c == 0, "Closing Settings must publish an empty layer, not retain its sheet")
 	assert(state.fields.f_filter.text == "review é😀", "Repeated dialog dismissal must preserve the inspected query")
 end
+-- Settings offer the widget click (popup or open dev) and the floating surface, and persist each choice.
+local function offers(node, act): boolean
+	if type(node) ~= "table" then return false end
+	for _, v in node do
+		if v == act or offers(v, act) then return true end
+	end
+	return false
+end
+local opened_urls = {}
+local settings_cx = table.clone(cx)
+settings_cx.open = function(_, url) table.insert(opened_urls, url) end
+Shim.kv.surface, Shim.kv.widget_click = nil, nil
+panel.event(state, { ev = "action", act = "settings" }, settings_cx)
+local sheet = panel.view(state, settings_cx).layer
+assert(offers(sheet, "widget_click=popup") and offers(sheet, "widget_click=open") and offers(sheet, "surface=floating"),
+	"Settings must offer the widget click choice and the floating surface")
+panel.event(state, { ev = "action", act = "widget_click", value = "open" }, settings_cx)
+assert(Shim.kv.widget_click == "open", "Choosing Open dev must persist the widget click")
+panel.event(state, { ev = "action", act = "widget_click", value = "popup" }, settings_cx)
+assert(Shim.kv.widget_click == "popup", "Choosing Popup must persist the widget click")
+panel.event(state, { ev = "action", act = "surface", value = "floating" }, settings_cx)
+assert(Shim.kv.surface == "floating" and opened_urls[#opened_urls] == "devcli://surface?value=floating",
+	"Choosing Floating must persist it and let the window float dev")
+panel.event(state, { ev = "action", act = "modal.close" }, settings_cx)
+Shim.kv.surface, Shim.kv.widget_click = nil, nil
+print("widget click and floating settings retained")
 print("native modal context retained")
 
 -- Placement and visibility survive focus changes in different sessions.

@@ -211,6 +211,14 @@ Shim.tern = {
 			table.sort(names)
 			return names
 		end,
+		mkdir = function(p)
+			synchronous(fs.writeDir, p)
+		end,
+		remove = function(p)
+			synchronous(function()
+				if fs.isDir(p) then fs.removeDir(p) elseif fs.isFile(p) then fs.removeFile(p) end
+			end)
+		end,
 	},
 	json = {
 		encode = function(v, pretty)
@@ -350,7 +358,7 @@ function Shim.window_cx()
 	local next_pane = 100
 	cx.canvases = canvases
 	cx.native_panes = {}
-	cx.record.events, cx.record.moves, cx.record.parked = {}, {}, {}
+	cx.record.events, cx.record.moves, cx.record.parked, cx.record.actions, cx.record.floats = {}, {}, {}, {}, {}
 	cx.canvas = {
 		list = function()
 			local out = {}
@@ -436,6 +444,13 @@ function Shim.window_cx()
 	cx.layout.unpark = function(_, pane)
 		local entry = cx.native_panes[pane]
 		if entry then entry.info.parked, entry.info.tab = false, cx.tab or 7 end
+		return true
+	end
+	cx.layout.float = function(_, pane, over, corner, opts)
+		table.insert(cx.record.floats, { pane = pane, over = over, corner = corner, opts = opts })
+		local entry = cx.native_panes[pane]
+		if not entry then return false, "no pane" end
+		entry.info.floating = true
 		return true
 	end
 	cx.sessions = {
@@ -559,6 +574,9 @@ function Shim.window_cx()
 	end
 	function cx:open(target)
 		table.insert(self.record.opened, target)
+	end
+	function cx:action(name)
+		table.insert(self.record.actions, name)
 	end
 	return cx
 end

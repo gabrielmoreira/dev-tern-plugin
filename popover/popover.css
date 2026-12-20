@@ -1,0 +1,107 @@
+/* dev workspaces popup. Theme variables only, so light, dark and glass themes follow. */
+.dv-pop {
+	display: flex;
+	flex-direction: column;
+	width: 520px;
+	max-height: 70vh;
+	color: var(--t1);
+	font-size: 13px;
+}
+.dv-head {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 12px 14px;
+	border-bottom: 1px solid var(--l2);
+}
+.dv-title { flex: 1; font-weight: 600; font-size: 14px; }
+.dv-ic { display: inline-flex; width: 16px; height: 16px; flex: none; color: var(--t3); }
+.dv-ic.observed { color: var(--accent); }
+.dv-seg { display: flex; gap: 2px; padding: 2px; border-radius: 7px; background: var(--l1); }
+.dv-seg-btn {
+	border: 0;
+	padding: 3px 9px;
+	border-radius: 5px;
+	background: transparent;
+	color: var(--t3);
+	font: inherit;
+	font-size: 12px;
+	cursor: pointer;
+}
+.dv-seg-btn.on { background: var(--bg-4); color: var(--t1); box-shadow: 0 0 0 1px var(--l2); }
+.dv-body { flex: 1; min-height: 0; overflow: auto; padding: 4px 14px; }
+.dv-group + .dv-group { margin-top: 6px; }
+.dv-group-title {
+	margin: 8px 0 2px;
+	font-size: 11px;
+	font-weight: 600;
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+	color: var(--t3);
+}
+.dv-group-title.tone-warn { color: var(--warn); }
+.dv-ws { padding: 4px 0; }
+.dv-ws + .dv-ws { border-top: 1px solid var(--l1); }
+.dv-line { display: flex; align-items: center; gap: 8px; min-height: 28px; }
+.dv-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
+.dv-root { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--t3); font-size: 12px; }
+.dv-status { margin-left: auto; white-space: nowrap; color: var(--t3); font-size: 12px; }
+.dv-status.tone-accent { color: var(--accent); }
+.dv-status.tone-ok { color: var(--ok); }
+.dv-status.tone-warn { color: var(--warn); }
+.dv-agent .dv-status { margin-left: 0; }
+.dv-age { margin-left: auto; color: var(--t3); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dv-filter {
+	margin: 8px 14px 2px;
+	padding: 5px 9px;
+	border: 1px solid var(--l2);
+	border-radius: 6px;
+	background: var(--l1);
+	color: var(--t1);
+	font: inherit;
+	font-size: 12px;
+	outline: none;
+}
+.dv-filter:focus { border-color: var(--accent); }
+/* Agents hang off their workspace with a tree line, like Tern's Workers panel. */
+.dv-agent { position: relative; padding-left: 24px; }
+.dv-agent .dv-name { font-weight: 400; color: var(--t2); }
+.dv-agent::before {
+	content: '';
+	position: absolute;
+	left: 7px;
+	top: -6px;
+	bottom: 0;
+	border-left: 1px solid var(--l2);
+}
+.dv-agent.last::before { bottom: 50%; }
+.dv-agent::after {
+	content: '';
+	position: absolute;
+	left: 7px;
+	top: 50%;
+	width: 10px;
+	border-top: 1px solid var(--l2);
+}
+.dv-btn {
+	border: 0;
+	padding: 3px 8px;
+	border-radius: 6px;
+	background: transparent;
+	color: var(--t2);
+	font: inherit;
+	font-size: 12px;
+	white-space: nowrap;
+	cursor: pointer;
+}
+.dv-btn:hover { background: var(--l1); color: var(--t1); }
+.dv-btn.subtle { color: var(--t3); }
+.dv-empty { margin: 16px 0; color: var(--t3); text-align: center; }
+.dv-foot {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	padding: 8px 14px;
+	border-top: 1px solid var(--l2);
+}
+.dv-summary { flex: 1; color: var(--t3); font-size: 12px; }

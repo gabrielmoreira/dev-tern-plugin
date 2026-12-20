@@ -25,9 +25,29 @@ local function world()
 	cx.sessions.list = function() return { { id = 1, host = 0, name = "First" }, { id = 2, host = 0, name = "Second" } } end
 	cx.sessions.switch = function(_, id) state.current = id end
 	cx.session.tabs = function() return state.tabs end
-	cx.session.panes = function() return state.panes end
+	-- The world's panes plus the blocks the plugin opened into it, so placement finds an anchor in every tab.
+	local native_tab_of, native_pane = cx.session.tab_of, cx.session.pane
+	local function world_pane(id) for _, p in state.panes do if p.pane == id then return p end end return nil end
+	cx.session.panes = function()
+		local out = table.clone(state.panes)
+		for _, entry in cx.native_panes do table.insert(out, entry.info) end
+		return out
+	end
+	cx.session.pane = function(self, id) return world_pane(id) or native_pane(self, id) end
+	cx.session.tab_of = function(self, id)
+		local p = world_pane(id)
+		return if p then p.tab else native_tab_of(self, id)
+	end
+	cx.session.layout = function(_, tab)
+		for _, p in state.panes do if p.tab == tab then return { root = { pane = p.pane } } end end
+		return nil
+	end
 	cx.session.focused = function() return state.focused end
-	cx.layout.focus = function(_, pane) state.focused = pane end
+	cx.layout.focus = function(_, pane)
+		state.focused = pane
+		local p = world_pane(pane)
+		if p then cx.tab = p.tab end
+	end
 	cx.layout.new_tab = function() error("The widget must not create a tab") end
 	cx.sessions.create = function() error("The widget must not create a session") end
 	return cx, state
@@ -283,4 +303,111 @@ test("the widget toggles immediately while CLI inventory is still pending", func
 		"Another widget click must show exactly one docked navigator")
 end)
 
+-- Popup mode: the companion package draws; devcli owns the data and every action.
+local DATA = base .. "/.local/it-popup-" .. tostring(os.time())
+Shim.tern.plugin.data = DATA
+local fs = Shim.tern.fs
+local function companion(installed)
+	fs.remove(DATA)
+	fs.mkdir(DATA .. "/popover")
+	fs.mkdir(DATA .. "/companion")
+	if installed then fs.write(DATA .. "/companion/plugin.toml", "id = \"devcli-popover\"\n") end
+	fs.write(DATA .. "/popover/companion.json", Shim.tern.json.encode({ protocol = 1, dir = DATA .. "/companion" }))
+end
+local function click(cx)
+	local id = string.match(Shim.widgets.dev.render(nil).command, "^plugin%.devcli%.(.+)$")
+	Shim.commands[id].run(cx)
+end
+local function written()
+	local ok, text = pcall(fs.read, DATA .. "/popover/model.json")
+	assert(ok, "The popup click did not write a model for the companion")
+	return Shim.tern.json.decode(text)
+end
+local function request(act, id)
+	fs.write(DATA .. "/popover/request.json", Shim.tern.json.encode({ protocol = 1, act = act, id = id }))
+	Shim.commands.popover_request.run(Shim.cx)
+end
+
+test("a popup click hands the companion a versioned model instead of opening a block", function()
+	companion(true)
+	local cx, state = world()
+	Shim.cx, Shim.kv.sidebar, Shim.kv.surface, Shim.kv.widget_click = cx, false, nil, nil
+	table.insert(state.panes, { pane = 201, tab = 20, kind = "agent", cwd = beta.path })
+	cx.agents = { list = function() return { { pane = 201, state = "waiting_input", command = "omp" } } end }
+	menu(cx)
+	for _, handler in Shim.handlers.agent_state do handler({ pane = 201, old = "working", new = "waiting_input" }, cx) end
+	Shim.settle()
+	click(cx)
+	assert(cx.record.actions[1] == "plugin.devcli-popover.toggle", "The click must ask the companion to show the popup")
+	assert(next(cx.native_panes) == nil and Shim.kv.sidebar == false, "Popup mode must not open the dev block")
+	local file = written()
+	assert(file.protocol == 1 and file.model.sort == "activity", "The model must carry its protocol version")
+	local first = file.model.groups[1]
+	assert(first.title == "Needs attention · 1" and first.rows[1].name == "alpha", "Attention leads the popup")
+	local agent = first.rows[1].agents[1]
+	assert(agent and agent.status == "Waiting" and agent.age == "<1m", "Agents carry status and age")
+	local names = {}
+	for _, group in file.model.groups do for _, row in group.rows do table.insert(names, row.name) end end
+	assert(#names == 4, "Every registered workspace reaches the popup")
+end)
+
+test("popup requests act through devcli and keep the popup current", function()
+	companion(true)
+	local cx, state = world()
+	Shim.cx, Shim.kv.sidebar, Shim.kv.surface, Shim.kv.widget_click = cx, false, nil, nil
+	menu(cx)
+	click(cx)
+	local row
+	for _, group in written().model.groups do
+		for _, r in group.rows do if r.observed and r.root == "/widget-extra" then row = r end end
+	end
+	assert(row, "The observed workspace on the other root has a row")
+	request("go", row.id)
+	assert(state.current == 2 and state.focused == 200, "Go to must focus the existing destination")
+	click(cx)
+	request("sort", "name")
+	assert(Shim.kv.workspace_sort == "name" and written().model.sort == "name", "Sort is devcli's shared preference")
+	assert(cx.record.actions[#cx.record.actions] == "plugin.devcli-popover.refresh", "An open popup is refreshed")
+	request("panel", "")
+	local shown = next(cx.native_panes)
+	assert(shown and cx.native_panes[shown].info.tab == 20 and Shim.kv.sidebar == true, "Open dev shows the full dev UI in the current tab")
+	request("panel", "")
+	assert(cx.native_panes[shown] and Shim.kv.sidebar == true, "Open dev from the popup never hides dev")
+	local before = #cx.record.actions
+	fs.write(DATA .. "/popover/request.json", Shim.tern.json.encode({ protocol = 2, act = "panel" }))
+	Shim.commands.popover_request.run(cx)
+	assert(#cx.record.actions == before, "A request from another protocol version is ignored")
+	Shim.kv.workspace_sort = nil
+end)
+
+test("without an installed companion a popup click opens dev", function()
+	companion(false)
+	local cx = world()
+	Shim.cx, Shim.kv.sidebar, Shim.kv.surface, Shim.kv.widget_click = cx, false, nil, nil
+	click(cx)
+	assert(#cx.record.actions == 0 and Shim.kv.sidebar == true, "A removed companion must fall back to the sidebar")
+	click(cx)
+end)
+
+test("the click can open dev directly, as a panel or floating", function()
+	companion(true)
+	local cx = world()
+	Shim.cx, Shim.kv.sidebar, Shim.kv.surface, Shim.kv.widget_click = cx, false, "panel", "open"
+	click(cx)
+	local pane = next(cx.native_panes)
+	assert(pane and #cx.record.actions == 0 and Shim.kv.sidebar == false, "Open mode shows the panel")
+	cx.layout:close(pane)
+	Shim.kv.surface = "floating"
+	click(cx)
+	local floating = next(cx.native_panes)
+	assert(floating and cx.record.floats[1].pane == floating, "Floating opens the dev block floating")
+	for _, handler in Shim.handlers.focus or {} do handler({}, cx) end
+	Shim.settle()
+	click(cx)
+	assert(cx.native_panes[floating] and not next(cx.native_panes, floating) and #cx.record.floats == 1,
+		"Focus and another click keep the one floating block")
+	Shim.kv.surface, Shim.kv.widget_click = nil, nil
+end)
+
+fs.remove(DATA)
 assert(failures == 0, tostring(failures) .. " widget scenarios failed")

@@ -141,4 +141,26 @@ test("activity groups sort before paging and retain truthful filtered counts", f
 	assert(string.find(filtered, "Needs attention · 1", 1, true) and not string.find(filtered, "Working ·", 1, true))
 end)
 
+test("agent ages give exact minutes and approximate hours and days", function()
+	local now = os.time()
+	local cases = {
+		{ 0, "<1m" }, { 59, "<1m" }, { 60, "1m" }, { 59 * 60 + 59, "59m" },
+		{ 3600, "~1h" }, { 3 * 3600 + 29 * 60, "~3h" }, { 3 * 3600 + 50 * 60, "~4h" },
+		{ 23 * 3600 + 40 * 60, "~1d" }, { 2 * 86400 + 3600, "~2d" },
+	}
+	for _, case in cases do
+		local got = View.agent_age(now - case[1])
+		assert(got == case[2], tostring(case[1]) .. "s should read " .. case[2] .. ", got " .. tostring(got))
+	end
+	assert(View.agent_age(nil) == nil, "An agent seen before the window loaded has no known age")
+	local s = state()
+	table.insert(s.workspaces, { name = "long", path = "/work/long" })
+	table.insert(s.presence.panes, {
+		pane = 120, tab = 10, kind = "agent", cwd = "/work/long",
+		agent = { state = "working", name = "OMP", at = now - (3 * 3600 + 50 * 60) },
+	})
+	local _, text = inspect(s)
+	assert(string.find(text, "~4h ago", 1, true), "The panel shows the same age as the popup")
+end)
+
 process.exit(if failed == 0 then 0 else 1)

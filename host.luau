@@ -723,12 +723,18 @@ doctor_context_matches = function(entry)
 end
 
 settings_view = function(state)
-		local current = if tern.kv.get("surface") == "panel" then "panel" else "sidebar"
+		local stored = tern.kv.get("surface")
+		local current = if stored == "panel" or stored == "floating" then stored else "sidebar"
+		local click = if tern.kv.get("widget_click") == "open" then "open" else "popup"
 		local config = ShellEnv.config()
 		if state.doctor and not doctor_context_matches(state.doctor) then state.doctor = nil end
 		local function choice(text: string, value: string)
 			local on = current == value
 			return View.button(text, "surface=" .. value, { on = on, variant = if on then "primary" else "default", size = "md" })
+		end
+		local function click_choice(text: string, value: string)
+			local on = click == value
+			return View.button(text, "widget_click=" .. value, { on = on, variant = if on then "primary" else "default", size = "md" })
 		end
 		local side = if tern.kv.get("sidebar_side") == "left" then "left" else "right"
 		local function side_choice(text: string, value: string)
@@ -736,9 +742,14 @@ settings_view = function(state)
 			return View.button(text, "sidebar.side=" .. value, { on = on, variant = if on then "primary" else "default", size = "md" })
 		end
 		local kids = {
+			label("Widget click"),
+			View.with(ui.row({ click_choice("Popup · quick switch", "popup"), click_choice("Open dev", "open") }), { role = View.role("choices") }),
+			View.hint("Popup lists workspaces and their agents above the status bar; it needs the devcli-popover companion plugin and opens dev without it. Open dev shows dev as chosen below."),
 			label("Open dev as"),
-			View.with(ui.row({ choice("Sidebar · follows tabs", "sidebar"), choice("Panel · stays in tab", "panel") }), { role = View.role("choices") }),
-			View.hint("Same navigator and data. Sidebar moves to the active tab on the chosen side. Panel opens beside the focused block and stays in that tab when you switch tabs. dev: Open (Ctrl+Alt+Shift+D) shows the chosen mode in the current tab."),
+			View.with(ui.row({
+				choice("Sidebar · follows tabs", "sidebar"), choice("Panel · stays in tab", "panel"), choice("Floating · over the tab", "floating"),
+			}), { role = View.role("choices") }),
+			View.hint("Same navigator and data. Sidebar moves to the active tab on the chosen side. Panel opens beside the focused block and stays in that tab when you switch tabs. Floating opens it over the tab. dev: Open (Ctrl+Alt+Shift+D) shows the chosen mode in the current tab."),
 			label("Sidebar side"),
 			View.with(ui.row({ side_choice("Left", "left"), side_choice("Right", "right") }), { role = View.role("choices") }),
 			View.hint("Right by default. The side is remembered across tabs; existing content blocks keep their arrangement."),
@@ -772,7 +783,10 @@ settings_event = function(state, ev: UiEvent, cx: BlockCx)
 			return
 		end
 		if ev.act == "modal.close" then state.settings = nil return end
-		if ev.act == "surface" and (ev.value == "sidebar" or ev.value == "panel") then
+		if ev.act == "widget_click" and (ev.value == "popup" or ev.value == "open") then
+			tern.kv.set("widget_click", ev.value)
+			cx:render()
+		elseif ev.act == "surface" and (ev.value == "sidebar" or ev.value == "panel" or ev.value == "floating") then
 			tern.kv.set("surface", ev.value)
 			cx:open("devcli://surface?value=" .. ev.value)
 			cx:render()

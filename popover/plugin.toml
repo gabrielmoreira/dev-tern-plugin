@@ -1,0 +1,13 @@
+schema = 1
+id = "devcli-popover"
+name = "dev popup"
+version = "0.1.0"
+description = "The workspaces popup above the status bar for the dev plugin (devcli). Install both; dev keeps the data and actions."
+icon = "layers"
+window = "window.luau"
+# Also loaded globally: on Tern 0.9.60 the statusbar.popover mount did not apply the entry's own styles.
+styles = ["popover.css", "popover-host.css"]
+
+[ui.popover]
+entry = "popover.luau"
+styles = ["popover.css"]
