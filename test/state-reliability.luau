@@ -282,6 +282,20 @@ for _, mode in { "current", "workspaces" } do
 	end
 end
 
+test("a refresh reads the workspace status without waiting for the mirrors", function()
+	local dev = new_dev()
+	local s = watching(dev, "/root-a")
+	Store.refresh(s, nil, true)
+	answer(latest(dev, "roots"), { { path = "/root-a" } })
+	answer(latest(dev, "current"), { root = "/root-a", source = "default" })
+	answer(latest(dev, "workspaces"), workspaces("/root-a"))
+	local status = latest(dev, "status")
+	answer(latest(dev, "mirrors"), {})
+	assert(s.status.task.loading, "The mirrors answering must not settle a status still being read")
+	answer(status, clean("clean"))
+	assert(not s.status.task.loading and s.status.task.data ~= nil, "The early status read must be published")
+end)
+
 test("a manual remote check survives a same-root refresh", function()
 	local dev = new_dev()
 	local s = watching(dev, "/root-a")

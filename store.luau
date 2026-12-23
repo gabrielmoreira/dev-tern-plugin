@@ -787,35 +787,10 @@ function Store.inspect(s, cx, name: string?)
 	end
 end
 
--- After a refresh: re-reads the selected workspace's browser, the mirror on screen, and the status of the selected
--- and focused workspaces, one at a time with a short gap, so neither the UI thread nor dev is flooded. A newer
--- refresh (gen) abandons the chain. Every other status read before is kept, marked stale.
-local function load_details(s, gen: number, cx)
-	local selected = Store.workspace(s, s.selected)
-	for name in s.files do
-		if not selected or name ~= selected.name then
-			s.files[name] = nil
-		end
-	end
-	if selected then
-		load_browser(s, cx, selected)
-	end
-	if s.browse then
-		local m = find_mirror(s, s.browse.name)
-		if m and Store.norm(m.path) == Store.norm(s.browse.root) then
-			local b = fresh_browser(s.browse.root, s.browse.name, true, s.browse)
-			s.browse = b
-			read_open(s, cx, b)
-		else
-			s.browse = nil
-			if s.screen == "mirror" then
-				s.screen = "mirrors"
-			end
-		end
-	end
-	if s.modal == "add" and not Store.workspace(s, s.modal_ws) then
-		close_modal(s)
-	end
+-- After the workspace list arrives: reads the status of the selected and focused workspaces, one at a time with
+-- a short gap, so neither the UI thread nor dev is flooded. It does not wait for the mirrors, which are slower. A
+-- newer refresh (gen) abandons the chain. Every other status read before is kept, marked stale.
+local function load_statuses(s, gen: number, cx)
 	local wanted = { [s.selected or ""] = true, [s.active_ws or ""] = true }
 	local queue = {}
 	for _, w in s.workspaces do
@@ -851,6 +826,35 @@ local function load_details(s, gen: number, cx)
 		end)
 	end
 	step(1)
+end
+
+-- After a refresh: re-reads the selected workspace's browser and the mirror on screen.
+local function load_views(s, cx)
+	local selected = Store.workspace(s, s.selected)
+	for name in s.files do
+		if not selected or name ~= selected.name then
+			s.files[name] = nil
+		end
+	end
+	if selected then
+		load_browser(s, cx, selected)
+	end
+	if s.browse then
+		local m = find_mirror(s, s.browse.name)
+		if m and Store.norm(m.path) == Store.norm(s.browse.root) then
+			local b = fresh_browser(s.browse.root, s.browse.name, true, s.browse)
+			s.browse = b
+			read_open(s, cx, b)
+		else
+			s.browse = nil
+			if s.screen == "mirror" then
+				s.screen = "mirrors"
+			end
+		end
+	end
+	if s.modal == "add" and not Store.workspace(s, s.modal_ws) then
+		close_modal(s)
+	end
 end
 
 -- Re-reads one workspace's status when the last attempt is older than `max_age` seconds (the status line asks as
@@ -949,12 +953,13 @@ function Store.refresh(s, cx, force: boolean?)
 	end
 	s.root = chosen_root()
 	redraw(s, cx)
+	local reading_statuses = false
 	local function finish(c)
 		if gen ~= s.gen then
 			return
 		end
 		s.loading = false
-		settle_statuses(s)
+		if not reading_statuses then settle_statuses(s) end
 		if not s.load_error and not s.mirrors_error then s.loaded_at = os.time() end
 		local after = s.after_load
 		if after then
@@ -965,7 +970,7 @@ function Store.refresh(s, cx, force: boolean?)
 		if s.reload then
 			Store.refresh(s, c)
 		elseif not s.load_error then
-			load_details(s, gen, c)
+			load_views(s, c)
 		end
 	end
 	-- Each step runs guarded: a plugin error ends this refresh with a visible error instead of leaving
@@ -1023,6 +1028,12 @@ function Store.refresh(s, cx, force: boolean?)
 				else
 					s.load_error = ls.error
 					s.workspaces_stale = true
+				end
+				if ls.ok then
+					-- Older readings end here; the ones started next belong to this refresh.
+					settle_statuses(s)
+					reading_statuses = true
+					load_statuses(s, gen, c3 or c2 or c1)
 				end
 				s.dev.mirrors(rooted(s), step(function(mirrors, c4)
 					if mirrors.ok then s.mirrors = mirrors.value end
