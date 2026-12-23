@@ -14,6 +14,7 @@ local Shim = {
 	env_override = {}, -- what tern.getenv answers instead of the real environment
 	pending = 0, -- process callbacks and short timers not yet run
 	runs = {}, -- every argv started
+	run_options = {}, -- the options of each run, in the same order
 	logs = {},
 	kv = {},
 	commands = {},
@@ -134,6 +135,7 @@ local function run(argv, opts, cb)
 		error("spawn failed: program not found: " .. program)
 	end
 	table.insert(Shim.runs, table.clone(argv))
+	table.insert(Shim.run_options, if opts then table.clone(opts) else {})
 	local args = table.move(argv, 2, #argv, 1, {})
 	local trace = process.env.SHIM_DEBUG
 	if trace then

@@ -297,7 +297,7 @@ end
 type Op = {
 	argv: (i: { [string]: any }) -> { string },
 	tail: ((i: { [string]: any }) -> { string })?, -- after `--`, past dev's own flags (qmd options)
-	slow: boolean?, -- network or worktree work: the long timeout
+	slow: (boolean | (i: { [string]: any }) -> boolean)?, -- network or worktree work: the long timeout
 	unrooted: boolean?, -- reads ~/.dev.toml, takes no --root
 	read: ((data: any, i: { [string]: any }) -> any)?, -- dev's JSON to the value the store gets; nil = bad shape
 }
@@ -372,6 +372,11 @@ local OPS: { [string]: Op } = {
 
 	-- Mount states of `i.ws`: from disk, or with `i.refresh` after fetching the remotes.
 	status = {
+		-- With `i.refresh` dev fetches every remote, under git's remote deadline: give it the long window so a
+		-- stuck fetch ends with dev naming git, not this side's bare timeout.
+		slow = function(i)
+			return i.refresh == true
+		end,
 		argv = function(i)
 			return { "ws", "status", i.ws, if i.refresh then "--refresh" else "--offline" }
 		end,
@@ -751,6 +756,12 @@ local OPS: { [string]: Op } = {
 	},
 }
 
+-- How long a run of `op` with input `i` may take before this side gives up on it.
+function DevCli.window_ms(op: Op, i: { [string]: any }): number
+	local slow = if type(op.slow) == "function" then op.slow(i) else op.slow
+	return if slow then SLOW_MS else READ_MS
+end
+
 local function run(name: string, op: Op, input: { [string]: any }?, done: (Result, any) -> ())
 	local i = input or {}
 	local home = if tern.runtime.os == "windows" then tern.getenv("USERPROFILE") else tern.getenv("HOME")
@@ -796,7 +807,7 @@ local function run(name: string, op: Op, input: { [string]: any }?, done: (Resul
 			local child_env = table.clone(env)
 			child_env.NO_COLOR, child_env.FORCE_COLOR = "1", "0"
 			local options: ProcessOptions = {
-				cwd = cwd, timeout_ms = if op.slow then SLOW_MS else READ_MS, env = child_env,
+				cwd = cwd, timeout_ms = DevCli.window_ms(op, i), env = child_env,
 			}
 			local ok, err = pcall(ShellEnv.run, argv, options, function(result: ProcessResult, cx: any)
 				local answer = DevCli.decode(result)

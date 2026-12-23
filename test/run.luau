@@ -312,6 +312,23 @@ do
 	check("mirrors are still read on their own", seen.mirror == 1, serde.encode("json", seen))
 end
 
+section("a status that fetches gets the long window")
+do
+	local function window_of(input)
+		local from = #Shim.runs
+		Dev.status(input, function() end)
+		Shim.settle()
+		for i = from + 1, #Shim.runs do
+			if Shim.runs[i][2] == "ws" and Shim.runs[i][3] == "status" then return Shim.run_options[i].timeout_ms end
+		end
+		return nil
+	end
+	local offline = window_of({ root = ROOT_A, ws = "alpha-seed" })
+	local fetching = window_of({ root = ROOT_A, ws = "alpha-seed", refresh = true })
+	check("offline status keeps the read window", offline == 60 * 1000, offline)
+	check("refresh status gets the slow window, past git's remote deadline", fetching == 15 * 60 * 1000, fetching)
+end
+
 section("two stores in one VM share one refresh")
 do
 	local a, b = new_store(), new_store()
