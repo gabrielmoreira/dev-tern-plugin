@@ -119,19 +119,27 @@ test("hover actions target the displayed workspace even across roots and reorder
 	assert(cx.record.picks[2].placeholder == "Open not-observed in…", "Open must offer a destination session")
 	press(cx, card[2], "go")
 	assert(state.current == 2 and state.focused == 200, "Go to must focus the observed workspace on the other root")
-	local start, input = Dev.start, nil
-	Dev.start = function(i, done)
-		input = i
-		done({ ok = true, value = { reused = true } }, cx)
+	local opened = nil
+	cx.layout.new_tab = function(_, launch)
+		opened = launch
+		return 900
 	end
 	press(cx, card[2], "omp")
-	assert(input.root == "/widget-extra" and input.ws == "alpha", "OMP must not use the default root for a duplicate name")
-	input = nil
+	assert(opened and opened.cwd == beta.path and opened.command == "omp",
+		"OMP must open in the displayed workspace, not the same name on the default root")
+	opened = nil
 	-- An unchanged reread (focus, poll, the picker) keeps the open card's rows.
 	menu(cx)
 	press(cx, card[2], "omp")
-	assert(input and input.ws == "alpha", "An unchanged inventory must keep the open card working")
-	input = nil
+	assert(opened and opened.cwd == beta.path, "An unchanged inventory must keep the open card working")
+	opened = nil
+	-- An idle agent is still running: focus it instead of starting a second one.
+	cx.agents = { list = function() return { { pane = 200, state = "idle", command = "omp" } } end }
+	state.current, state.focused = 1, 100
+	press(cx, card[2], "omp")
+	assert(not opened, "A running agent must not be duplicated")
+	assert(state.current == 2 and state.focused == 200, "The running agent's tab must be focused")
+	cx.agents = nil
 	local workspaces = Dev.workspaces
 	local gamma = { name = "gamma", path = "/widget-extra/gamma" }
 	Dev.workspaces = function(i, done)
@@ -141,8 +149,7 @@ test("hover actions target the displayed workspace even across roots and reorder
 	Dev.workspaces = workspaces
 	assert(#cx.record.picks[4].items == 5, "All workspaces must reach the full picker")
 	press(cx, card[2], "omp")
-	Dev.start = start
-	assert(not input, "An old card must not start OMP against a replacement inventory")
+	assert(not opened, "An old card must not start OMP against a replacement inventory")
 end)
 
 test("the hidden sidebar tracks attention across splits and Go to focuses the exact agent", function()

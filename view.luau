@@ -1126,7 +1126,7 @@ local function workspace_chrome(s): { any }
 	table.insert(actions, button("Open", act("open", w.name), {
 		variant = if entry then "quiet" else "primary", icon = "open", title = "Choose a Tern session or start a new one",
 	}))
-	table.insert(actions, button("Start OMP", act("start", w.name), { icon = "play", title = "Start or focus OMP in HerdR" }))
+	table.insert(actions, button("Start OMP", act("start", w.name), { icon = "play", title = "Focus this workspace's agent, or open OMP in a new tab" }))
 	table.insert(actions, button("More", "ws.more", { variant = "quiet", on = s.workspace_more, title = "Workspace options and preferences" }))
 	local chrome = { with(ui.row(actions), { role = role("workspace-actions"), key = "workspace-actions" }) }
 	if s.workspace_more then

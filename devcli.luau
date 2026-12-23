@@ -587,16 +587,6 @@ local OPS: { [string]: Op } = {
 		return { "ws", "remove", i.mount, "--ws", i.ws, "--yes" }
 	end },
 
-	-- Starts or focuses OMP in HerdR: { reused }.
-	start = {
-		slow = true,
-		argv = function(i)
-			return { "ws", "start", i.ws }
-		end,
-		read = function(data)
-			return { reused = type(data) == "table" and data.reused == true }
-		end,
-	},
 
 	-- `i.source`: one mirror by source URL (dev 5.4 resolves bare names only for linked mirrors); nil syncs all.
 	-- Answers { updated, stashed, up_to_date, skipped = { { path, reason } } }. dev lists up-to-date mirrors as

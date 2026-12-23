@@ -294,6 +294,9 @@ function Store.match_presence(workspaces, observation)
 				out[root] = entry
 			end
 			local agent = pane.agent
+			if pane.running and (not entry.running or pane.pane == tab.pane) then
+				entry.running = { pane = pane.pane, session = tab.session }
+			end
 			if agent and pane.kind == "agent" then
 				if agent.state ~= "working" then entry.attention += 1 end
 				local copy = table.clone(agent)
@@ -1834,10 +1837,10 @@ function Store.dispatch(s, cx, act: string, value: any)
 		end
 		return
 	elseif act == "start" and value then
-		mutate(s, cx, "start", { ws = value }, "Start OMP", function(v, c)
-			s.notice = { tone = "success", text = if v.reused then "OMP focused in HerdR" else "OMP started in HerdR" }
-			redraw(s, c)
-		end)
+		local w = Store.workspace(s, value)
+		if w then
+			env.effect(cx, "omp", { name = w.name, path = w.path })
+		end
 		return
 	elseif act == "copy" and value then
 		env.effect(cx, "copy", { text = value })

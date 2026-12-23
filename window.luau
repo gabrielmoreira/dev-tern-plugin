@@ -99,6 +99,8 @@ local function effect(cx, kind: string, data)
 		open_session(cx, data.name, data.path)
 	elseif kind == "presence" then
 		WorkspaceSessions.show_open(cx, data, navigation_options())
+	elseif kind == "omp" then
+		WorkspaceSessions.start_agent(cx, data, navigation_options())
 	elseif kind == "git" then
 		local ok, err = pcall(function()
 			cx.git:open(data.path, { how = "tab" }):next(function(_, failure, c)
@@ -957,19 +959,8 @@ local function widget_menu(cx)
 	end)
 end
 
-local starting = {}
 local function start_omp(cx, w)
-	if starting[w.path] then return end
-	starting[w.path] = true
-	DevCli.start({ root = w.root, ws = w.name }, function(result, c)
-		starting[w.path] = nil
-		local here = c or cx
-		if result.ok then
-			here:toast("success", if result.value.reused then "OMP focused in HerdR" else "OMP started in HerdR", w.name)
-		else
-			here:toast("error", "Could not start OMP", result.error.message)
-		end
-	end)
+	WorkspaceSessions.start_agent(cx, w, { workspaces = widget_inventory })
 end
 
 tern.on("widget_action", function(ev, cx)

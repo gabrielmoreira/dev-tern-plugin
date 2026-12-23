@@ -130,6 +130,7 @@ function WorkspaceSessions.observe(cx)
 					pane = pane.pane, tab = pane.tab, kind = pane.kind, path = pane.path,
 					cwd = if agent and agent.cwd and agent.cwd ~= "" then agent.cwd else pane.cwd,
 					agent = if agent then agent_status(pane, agent) else nil,
+					running = agent ~= nil and agent.state ~= "exited",
 					block = pane.block, parked = pane.parked,
 				})
 			end
@@ -285,6 +286,20 @@ function WorkspaceSessions.open(cx, workspace, opts)
 				open_in_session(here, workspace, opts, host, choice.session)
 			end
 		end)
+	end)
+end
+
+-- Focuses an agent already running in one of the workspace's tabs, idle ones included; otherwise opens a tab
+-- running OMP there, in the current session.
+function WorkspaceSessions.start_agent(cx, workspace, opts)
+	guarded(cx, workspace, function()
+		if not live(cx, workspace, opts) then return end
+		local entry = presence(WorkspaceSessions.observe(cx), workspace, opts)
+		if entry and entry.running then
+			focus_destination(cx, entry.running)
+			return
+		end
+		if not cx.layout:new_tab({ cwd = workspace.path, command = "omp" }) then error("the tab was not opened") end
 	end)
 end
 
