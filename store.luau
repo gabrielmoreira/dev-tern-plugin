@@ -947,6 +947,7 @@ function Store.refresh(s, cx, force: boolean?)
 		s.reload = true
 		return
 	end
+	if force and s.dev.fresh then s.dev.fresh() end
 	s.loading = true
 	s.loading_since = tern.now()
 	s.reload = false
@@ -1844,7 +1845,7 @@ function Store.dispatch(s, cx, act: string, value: any)
 	elseif act == "start" and value then
 		local w = Store.workspace(s, value)
 		if w then
-			env.effect(cx, "omp", { name = w.name, path = w.path, root = w.root })
+			env.effect(cx, "omp", { name = w.name, path = w.path, root = s.active_root })
 		end
 		return
 	elseif act == "copy" and value then

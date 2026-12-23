@@ -151,8 +151,10 @@ end
 local SHIM_TTL_MS = 5 * 60 * 1000
 local shim_targets: { [string]: { exe: string, at: number } } = {}
 
--- dev's feature set once known; nil until asked, or after dev was relocated.
-local features: { [string]: boolean }? = nil
+-- dev's feature set and until when it holds; nil until asked, or once dev turned out to be another one.
+local features: { set: { [string]: boolean }, till: number }? = nil
+-- How long a failure to say what dev offers counts as "nothing", so that each read does not ask again first.
+local FEATURES_RETRY_MS = 30 * 1000
 
 local function is_mise_shim(path: string, windows: boolean): boolean
 	local dir = string.lower((string.gsub(path, "\\", "/")))
@@ -843,6 +845,12 @@ local SHARED = {
 	labels = true, doctor = true, capabilities = true, snapshot = true, files_page = true, notes = true,
 }
 
+-- Other calls that change nothing the shared reads answer. They run on their own: their input may hold tables,
+-- which `call_key` leaves out.
+local READS = {
+	catalog = true, create_plan = true, pull_requests = true, pull_request = true, work_items = true, work_item = true, search = true,
+}
+
 -- Bumped when anything else finishes here: a read started before a change must not answer a caller after it.
 local changes = 0
 local inflight: { [string]: { changes: number, stamp: any, waiters: { (Result, any) -> () } } } = {}
@@ -873,7 +881,7 @@ local function call(name: string, input: { [string]: any }?, done: (Result, any)
 	local op = OPS[name]
 	if not SHARED[name] then
 		return run(name, op, input, function(r, cx)
-			changes += 1
+			if not READS[name] then changes += 1 end
 			done(r, cx)
 		end)
 	end
@@ -891,6 +899,11 @@ local function call(name: string, input: { [string]: any }?, done: (Result, any)
 			waiter(if i == 1 then r else copy(r), cx)
 		end
 	end)
+end
+
+-- Reads from here on start anew: a person asked for a refresh, perhaps after a change made outside the plugin.
+function DevCli.fresh()
+	changes += 1
 end
 
 for name in OPS do
@@ -919,6 +932,13 @@ local function take_kept(field: string, input: { [string]: any }?): Result?
 	return entry.answer
 end
 
+-- Whether dev no longer has a command it offered: it was rolled back, so what it offers is asked again.
+local function withdrawn(r: Result): boolean
+	if r.ok or r.error.code ~= "UNKNOWN_COMMAND" then return false end
+	features = nil
+	return true
+end
+
 function DevCli.roots(input: { [string]: any }?, done: (Result, any) -> ())
 	kept = nil
 	DevCli.features(function(have)
@@ -926,7 +946,10 @@ function DevCli.roots(input: { [string]: any }?, done: (Result, any) -> ())
 		local root = input and input.root
 		call("snapshot", { root = root }, function(r, cx)
 			local v = r.ok and r.value
-			if not (v and v.roots) then return call("roots", input, done) end
+			if not (v and v.roots) then
+				withdrawn(r)
+				return call("roots", input, done)
+			end
 			kept = {
 				at = tern.now(),
 				current = v.current and { root = same_root(root), answer = { ok = true, value = v.current } },
@@ -949,17 +972,15 @@ function DevCli.workspaces(input: { [string]: any }?, done: (Result, any) -> ())
 	call("workspaces", input, done)
 end
 
--- dev's feature set, asked once. A dev without `capabilities` (UNKNOWN_COMMAND) has none of them, and that answer is
--- kept; any other failure answers an empty set without keeping it, so the next call asks again.
+-- dev's feature set, kept as long as a resolved shim is: dev may be upgraded or rolled back while Tern stays open.
+-- A dev without `capabilities` (UNKNOWN_COMMAND) has none of them; any other failure counts as none for a short while.
 function DevCli.features(done: ({ [string]: boolean }) -> ())
-	if features then return done(features) end
+	if features and tern.now() < features.till then return done(features.set) end
 	call("capabilities", {}, function(r)
-		if r.ok then
-			features = r.value
-		elseif r.error.code == "UNKNOWN_COMMAND" then
-			features = {}
-		end
-		done(features or {})
+		local known = r.ok or r.error.code == "UNKNOWN_COMMAND"
+		local set = if r.ok then r.value else {}
+		features = { set = set, till = tern.now() + (if known then SHIM_TTL_MS else FEATURES_RETRY_MS) }
+		done(set)
 	end)
 end
 
@@ -1102,7 +1123,10 @@ function DevCli.read_dir(path: string, offset: number?, scope: FileScope?, done:
 	DevCli.features(function(have)
 		if named and have[if scope.mirror then "mirror-files" else "ws-files"] then
 			local input = { root = scope.root, ws = scope.ws, mirror = scope.mirror, path = path, offset = at, limit = DIR_PAGE }
-			return DevCli.files_page(input, function(r, cx) done(gone_as_enoent(r), cx) end)
+			return DevCli.files_page(input, function(r, cx)
+				if withdrawn(r) then return bun_dir(path, at, done) end
+				done(gone_as_enoent(r), cx)
+			end)
 		end
 		bun_dir(path, at, done)
 	end)
@@ -1134,11 +1158,14 @@ local function manifest_body(text: string): string
 	return (string.gsub(body, "^\n+", ""))
 end
 
--- Workspace folder `path`'s ws.md: { text = the body, modifiedAt = Unix seconds }; a regular file under 256 KiB.
+-- Workspace folder `path`'s ws.md: { text = the body, modifiedAt = Unix seconds }. Bun reads only a regular file under 256 KiB.
 function DevCli.manifest(path: string, scope: FileScope?, done: (Result, any) -> ())
 	DevCli.features(function(have)
 		if scope and scope.ws and have["ws-show"] then
-			return DevCli.notes({ root = scope.root, ws = scope.ws }, done)
+			return DevCli.notes({ root = scope.root, ws = scope.ws }, function(r, cx)
+				if withdrawn(r) then return bun_manifest(path, done) end
+				done(r, cx)
+			end)
 		end
 		bun_manifest(path, done)
 	end)
