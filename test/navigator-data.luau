@@ -102,7 +102,7 @@ local function new_dev()
 		return {}
 	end
 	function dev.git_folder() end
-	function dev.read_dir(path, offset, done)
+	function dev.read_dir(path, offset, _scope, done)
 		local call = { path = path, offset = offset, done = done }
 		table.insert(reads, call)
 		if not dev.hold then
@@ -110,7 +110,7 @@ local function new_dev()
 			done(serve(path, offset), nil)
 		end
 	end
-	function dev.manifest(path, done)
+	function dev.manifest(path, _scope, done)
 		local text = files[path .. "/ws.md"]
 		if text == nil then
 			return done({ ok = false, error = { code = "ENOENT", message = "ws.md does not exist in this workspace.", details = {} } }, nil)
@@ -290,7 +290,7 @@ end)
 test("a failing read is shown as an error without losing the page", function()
 	local dev = new_dev()
 	local s = in_root(dev, "/a")
-	dev.read_dir = function(_, _, done)
+	dev.read_dir = function(_, _, _, done)
 		done({ ok = false, error = { code = "BUN_MISSING", message = "Bun was not found.", nextStep = "Install Bun.", details = {} } }, nil)
 	end
 	Store.dispatch(s, nil, "ws", "task")
@@ -582,27 +582,27 @@ test("the Bun helper pages a directory sorted over all entries, with times for t
 	fs.writeFile(scratch .. "/A.txt", "a")
 	for i = 1, 150 do fs.writeFile(string.format("%s/n%03d.txt", scratch, i), "") end
 	fs.writeFile(scratch .. "/ws.md", "---\nname: x\n---\n\n# Hello\n")
-	local r = settled(function(done) Dev.read_dir(scratch, 0, done) end)
+	local r = settled(function(done) Dev.read_dir(scratch, 0, nil, done) end)
 	assert(r.ok, "read failed: " .. (r.error and (r.error.code .. " " .. r.error.message) or "?"))
 	local v = r.value
 	assert(v.total == 154 and #v.entries == 100 and v.offset == 0, "100 of 154: " .. v.total .. "/" .. #v.entries)
 	assert(v.entries[1].name == "sub" and v.entries[1].directory == true, "directories first")
 	assert(v.entries[2].name == "A.txt" and v.entries[3].name == "b.txt" and v.entries[4].directory == false, "then files without regard to case")
 	assert(type(v.entries[1].modifiedAt) == "number" and v.entries[1].path == scratch .. "/sub", "entries carry absolute paths and times")
-	local second = settled(function(done) Dev.read_dir(scratch, 100, done) end).value
+	local second = settled(function(done) Dev.read_dir(scratch, 100, nil, done) end).value
 	assert(#second.entries == 54 and second.offset == 100, "the second page holds the rest")
-	local past = settled(function(done) Dev.read_dir(scratch, 9999, done) end).value
+	local past = settled(function(done) Dev.read_dir(scratch, 9999, nil, done) end).value
 	assert(past.offset == 100 and #past.entries == 54, "an offset past the end clamps to the last page")
-	local inside = settled(function(done) Dev.read_dir(scratch .. "/sub", 0, done) end).value
+	local inside = settled(function(done) Dev.read_dir(scratch .. "/sub", 0, nil, done) end).value
 	assert(#inside.entries == 1 and inside.entries[1].name == "inner.txt" and inside.entries[1].directory == false, "a subdirectory lists its own entries")
-	local gone = settled(function(done) Dev.read_dir(scratch .. "/nope", 0, done) end)
+	local gone = settled(function(done) Dev.read_dir(scratch .. "/nope", 0, nil, done) end)
 	assert(not gone.ok and gone.error.code == "ENOENT", "a missing directory is ENOENT: " .. tostring(gone.error and gone.error.code))
 end)
 
 test("the Bun helper reads the manifest body and time; a missing one is ENOENT", function()
-	local r = settled(function(done) Dev.manifest(scratch, done) end)
+	local r = settled(function(done) Dev.manifest(scratch, nil, done) end)
 	assert(r.ok and r.value.text == "# Hello\n" and type(r.value.modifiedAt) == "number", "body without frontmatter, with a time: " .. tostring(r.ok and r.value.text))
-	local none = settled(function(done) Dev.manifest(scratch .. "/sub", done) end)
+	local none = settled(function(done) Dev.manifest(scratch .. "/sub", nil, done) end)
 	assert(not none.ok and none.error.code == "ENOENT", "no ws.md in sub")
 end)
 
@@ -615,7 +615,7 @@ test("a missing Bun is an actionable error, not a guessed listing", function()
 		return saved_exists(path)
 	end
 	Shim.env_override.PATH, Shim.env_override.Path = "/no/such/dir", "/no/such/dir"
-	local ok, r = pcall(settled, function(done) Dev.read_dir(scratch, 0, done) end)
+	local ok, r = pcall(settled, function(done) Dev.read_dir(scratch, 0, nil, done) end)
 	Shim.env_override.PATH, Shim.env_override.Path = saved_path, saved_Path
 	Shim.tern.fs.exists = saved_exists
 	assert(ok, tostring(r))

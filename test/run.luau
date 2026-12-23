@@ -964,6 +964,39 @@ do
 		and not next(cx.native_panes, restored) and has_kind(visible.view.main, "input") and visible.state.store.screen == "home")
 end
 
+section("files through dev, when dev offers them")
+do
+	local function settled(fn)
+		local out
+		fn(function(r) out = r end)
+		Shim.settle()
+		return out or { ok = false, error = { code = "NO_ANSWER", message = "the port never answered" } }
+	end
+	local have = settled(function(done) Dev.features(done) end)
+	check("dev lists the file reads", have["ws-files"] and have["mirror-files"] and have["ws-show"])
+
+	local path = ROOT_A .. "/ws/alpha-seed"
+	local scope = { root = ROOT_A, ws = "alpha-seed" }
+	-- Without Bun, so only dev can have answered.
+	local saved_exists = Shim.tern.fs.exists
+	Shim.tern.fs.exists = function(p)
+		local name = string.match(p, "([^/\\]+)$")
+		if name == "bun" or name == "bun.exe" then return false end
+		return saved_exists(p)
+	end
+	local page = settled(function(done) Dev.read_dir(path, 0, scope, done) end)
+	local listed = {}
+	for _, e in (page.value and page.value.entries) or {} do listed[e.name] = e end
+	check("dev lists a workspace folder", page.ok and listed["ws.md"] and page.value.offset == 0, page.error and page.error.code)
+	local escape = settled(function(done) Dev.read_dir(TMP, 0, scope, done) end)
+	check("dev refuses a folder outside the workspace", not escape.ok and escape.error.code == "PATH_OUTSIDE_FOLDER", escape.error and escape.error.code)
+	local missing = settled(function(done) Dev.read_dir(path .. "/nope", 0, scope, done) end)
+	check("a folder that went away is ENOENT", not missing.ok and missing.error.code == "ENOENT", missing.error and missing.error.code)
+	local notes = settled(function(done) Dev.manifest(path, scope, done) end)
+	check("dev reads ws.md without frontmatter", notes.ok and type(notes.value.text) == "string" and not string.find(notes.value.text, "^%-%-%-"), notes.error and notes.error.code)
+	Shim.tern.fs.exists = saved_exists
+end
+
 -- Report -----------------------------------------------------------------------------------------------------
 
 print(string.format("\n%d passed, %d failed", passed, #failures))

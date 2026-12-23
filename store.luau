@@ -472,7 +472,7 @@ end
 -- all of them (`total`) and the 0-based `offset` the dev port answered with. The port sorts the whole directory
 -- before slicing, so a page never changes when another loads. A request keeps the page shown until its answer
 -- replaces it, and an answer lands only in the browser and directory entry that asked: a root change, a refresh
--- or a newer request for the directory drops it. All file access goes through the dev port: read_dir, manifest.
+-- or a newer request for the directory drops it. All file access goes through the dev port: read_dir, manifest (each told the root and workspace or mirror).
 
 local function join(parent: string, name: string): string
 	return (string.gsub(parent, "[/\\]+$", "")) .. (if string.find(parent, "\\") then "\\" else "/") .. name
@@ -524,6 +524,11 @@ local function rebuild_activity(b)
 	b.activity = out
 end
 
+-- What the dev port needs to read through dev: the root and the workspace or mirror `b` shows.
+local function scope_of(s, b)
+	return { root = s.root, ws = if b.mirror then nil else b.name, mirror = if b.mirror then b.name else nil }
+end
+
 -- Requests `dir` of `b` at `offset` (0-based).
 local function read_dir(s, cx, b, dir: string, offset: number)
 	local prev = b.dirs[dir]
@@ -544,7 +549,7 @@ local function read_dir(s, cx, b, dir: string, offset: number)
 			d.error = error_text(r.error)
 		end
 		redraw(s, c or cx)
-	end, dir, offset)
+	end, dir, offset, scope_of(s, b))
 end
 
 -- Requests again every directory `b` has open, at the page it shows.
@@ -590,7 +595,7 @@ local function load_manifest(s, cx, b)
 			set_signal(b, "manifest", nil)
 		end
 		redraw(s, c or cx)
-	end, b.root)
+	end, b.root, scope_of(s, b))
 end
 
 -- ISO-8601 time as Unix seconds, or nil.

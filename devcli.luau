@@ -151,6 +151,9 @@ end
 local SHIM_TTL_MS = 5 * 60 * 1000
 local shim_targets: { [string]: { exe: string, at: number } } = {}
 
+-- dev's feature set once known; nil until asked, or after dev was relocated.
+local features: { [string]: boolean }? = nil
+
 local function is_mise_shim(path: string, windows: boolean): boolean
 	local dir = string.lower((string.gsub(path, "\\", "/")))
 	if string.find(dir, "/mise/shims/", 1, true) then return true end
@@ -564,6 +567,40 @@ local OPS: { [string]: Op } = {
 		end,
 	},
 
+	-- What this dev offers, as a set of feature names (dev capabilities, dev 7+). Older dev fails; see DevCli.features.
+	capabilities = { unrooted = true, argv = function()
+		return { "capabilities" }
+	end, read = function(data)
+		if type(data) ~= "table" or type(data.features) ~= "table" then return nil end
+		local set = {}
+		for _, f in data.features do set[tostring(f)] = true end
+		return set
+	end },
+
+	-- One page of folder `i.path` in workspace `i.ws` or mirror `i.mirror`: { entries, total, offset }.
+	files_page = {
+		argv = function(i)
+			local argv = if i.mirror then { "mirror", "files", i.mirror, i.path } else { "ws", "files", i.ws, i.path }
+			table.insert(argv, "--offset")
+			table.insert(argv, tostring(i.offset))
+			table.insert(argv, "--limit")
+			table.insert(argv, tostring(i.limit))
+			return argv
+		end,
+		read = function(data)
+			if type(data) ~= "table" or type(data.entries) ~= "table" or type(data.total) ~= "number" then return nil end
+			return { entries = list(data.entries), total = data.total, offset = tonumber(data.offset) or 0 }
+		end,
+	},
+
+	-- Workspace `i.ws`'s notes: { body, description?, modifiedAt }.
+	notes = { argv = function(i)
+		return { "ws", "show", i.ws }
+	end, read = function(data)
+		if type(data) ~= "table" or type(data.body) ~= "string" then return nil end
+		return { text = data.body, modifiedAt = tonumber(data.modifiedAt) }
+	end },
+
 	-- Marks `i.ws` as just used after the plugin opened it itself (dev 7+; older dev fails, which callers ignore).
 	touch = { argv = function(i)
 		return { "ws", "touch", i.ws }
@@ -760,6 +797,7 @@ local function run(name: string, op: Op, input: { [string]: any }?, done: (Resul
 			end)
 			if not ok then
 				located = nil
+				features = nil
 				table.clear(shim_targets)
 				finish(failure("SPAWN", "Tern could not start dev (" .. argv[1] .. ").", tostring(err)), env_cx)
 			end
@@ -771,6 +809,20 @@ for name, op in OPS do
 	DevCli[name] = function(input, done)
 		run(name, op, input, done)
 	end
+end
+
+-- dev's feature set, asked once. A dev without `capabilities` (UNKNOWN_COMMAND) has none of them, and that answer is
+-- kept; any other failure answers an empty set without keeping it, so the next call asks again.
+function DevCli.features(done: ({ [string]: boolean }) -> ())
+	if features then return done(features) end
+	run("capabilities", OPS.capabilities, {}, function(r)
+		if r.ok then
+			features = r.value
+		elseif r.error.code == "UNKNOWN_COMMAND" then
+			features = {}
+		end
+		done(features or {})
+	end)
 end
 
 -- Operations dev has no command for, done on the files dev reads. A dev API would answer these too.
@@ -801,11 +853,12 @@ function DevCli.folders(path: string, mounts: { string }): { { name: string, pat
 	return out
 end
 
--- File browsing: tern.fs can neither classify an entry without listing it nor report modification times, so
--- directory pages and ws.md come from one inline Bun script (node:fs, Bun is a dev doctor prerequisite). It is
--- started like dev is: through ShellEnv, with the arguments passed separately, never through a shell. One
--- request reads one directory: all Dirents are sorted (directories first, then name), only the requested page
--- is stat'ed, and nothing below it is read.
+-- File browsing: tern.fs can neither classify an entry without listing it nor report modification times. A dev that
+-- lists `ws-files`, `mirror-files` and `ws-show` in its capabilities answers directory pages and ws.md itself, and
+-- refuses a path that leaves the workspace or mirror. An older dev falls back to one inline Bun script (node:fs, Bun
+-- is a dev doctor prerequisite), started like dev is: through ShellEnv, with the arguments passed separately, never
+-- through a shell. Either way one request reads one directory: all entries are sorted (directories first, then
+-- name), only the requested page is stat'ed, and nothing below it is read.
 
 local MANIFEST_MAX_BYTES = 256 * 1024
 local DIR_PAGE = 100
@@ -889,12 +942,36 @@ local function bun(args: { string }, cwd: string, done: (Result, any) -> ())
 	end)
 end
 
+-- The Bun fallbacks, defined below.
+local bun_dir, bun_manifest
+
+-- Where a browser reads: `root` (nil: dev's default) and the workspace `ws` or mirror `mirror` it shows.
+export type FileScope = { root: string?, ws: string?, mirror: string? }
+
+-- dev's "nothing there" is the port's ENOENT, which the store treats as a folder that went away.
+local function gone_as_enoent(r: Result): Result
+	if not r.ok and r.error.code == "FILE_NOT_FOUND" then r.error.code = "ENOENT" end
+	return r
+end
+
 -- One page of directory `path`: { entries, total, offset }. `offset` (0-based, a multiple of 100 when asked in
 -- pages) is clamped to the last page. An entry is { name, path, directory, modifiedAt?, link?, broken? } and only
 -- this page's entries are stat'ed. A symbolic link sorts with the files (by its own name) and is `directory`
 -- when its target is one; `broken` marks a link whose target is gone. `total` counts every entry.
-function DevCli.read_dir(path: string, offset: number?, done: (Result, any) -> ())
-	bun({ "dir", path, tostring(math.max(0, math.floor(offset or 0))), tostring(DIR_PAGE) }, path, function(r, cx)
+function DevCli.read_dir(path: string, offset: number?, scope: FileScope?, done: (Result, any) -> ())
+	local at = math.max(0, math.floor(offset or 0))
+	local named = scope and (scope.ws or scope.mirror)
+	DevCli.features(function(have)
+		if named and have[if scope.mirror then "mirror-files" else "ws-files"] then
+			local input = { root = scope.root, ws = scope.ws, mirror = scope.mirror, path = path, offset = at, limit = DIR_PAGE }
+			return DevCli.files_page(input, function(r, cx) done(gone_as_enoent(r), cx) end)
+		end
+		bun_dir(path, at, done)
+	end)
+end
+
+function bun_dir(path: string, at: number, done: (Result, any) -> ())
+	bun({ "dir", path, tostring(at), tostring(DIR_PAGE) }, path, function(r, cx)
 		local v = r.value
 		if r.ok and not (type(v.entries) == "table" and type(v.total) == "number") then
 			r = failure("BAD_OUTPUT", "Bun listed the folder in an unexpected shape.")
@@ -920,7 +997,16 @@ local function manifest_body(text: string): string
 end
 
 -- Workspace folder `path`'s ws.md: { text = the body, modifiedAt = Unix seconds }; a regular file under 256 KiB.
-function DevCli.manifest(path: string, done: (Result, any) -> ())
+function DevCli.manifest(path: string, scope: FileScope?, done: (Result, any) -> ())
+	DevCli.features(function(have)
+		if scope and scope.ws and have["ws-show"] then
+			return DevCli.notes({ root = scope.root, ws = scope.ws }, done)
+		end
+		bun_manifest(path, done)
+	end)
+end
+
+function bun_manifest(path: string, done: (Result, any) -> ())
 	bun({ "file", join(path, "ws.md"), tostring(MANIFEST_MAX_BYTES) }, path, function(r, cx)
 		if r.ok and type(r.value.text) == "string" then
 			r = { ok = true, value = { text = manifest_body(r.value.text), modifiedAt = tonumber(r.value.modifiedAt) } }
