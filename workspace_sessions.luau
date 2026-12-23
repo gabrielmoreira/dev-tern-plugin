@@ -300,6 +300,7 @@ function WorkspaceSessions.start_agent(cx, workspace, opts)
 			return
 		end
 		if not cx.layout:new_tab({ cwd = workspace.path, command = "omp" }) then error("the tab was not opened") end
+		if opts and opts.opened then opts.opened(workspace) end
 	end)
 end
 

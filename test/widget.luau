@@ -124,9 +124,14 @@ test("hover actions target the displayed workspace even across roots and reorder
 		opened = launch
 		return 900
 	end
+	local touched = {}
+	local touch = Dev.touch
+	Dev.touch = function(i) table.insert(touched, i) end
 	press(cx, card[2], "omp")
 	assert(opened and opened.cwd == beta.path and opened.command == "omp",
 		"OMP must open in the displayed workspace, not the same name on the default root")
+	assert(#touched == 1 and touched[1].ws == beta.name and touched[1].root == "/widget-extra",
+		"Opening OMP must mark the displayed workspace as used on its own root")
 	opened = nil
 	-- An unchanged reread (focus, poll, the picker) keeps the open card's rows.
 	menu(cx)
@@ -138,6 +143,8 @@ test("hover actions target the displayed workspace even across roots and reorder
 	state.current, state.focused = 1, 100
 	press(cx, card[2], "omp")
 	assert(not opened, "A running agent must not be duplicated")
+	assert(#touched == 2, "Focusing a running agent is not a new use")
+	Dev.touch = touch
 	assert(state.current == 2 and state.focused == 200, "The running agent's tab must be focused")
 	cx.agents = nil
 	local workspaces = Dev.workspaces

@@ -60,6 +60,12 @@ local function navigation_options()
 	}
 end
 
+-- Opening a workspace counts as using it, as `dev ws start` records. Best effort: an older dev has no `ws touch`.
+local function touch(workspace)
+	if type(workspace.root) ~= "string" then return end
+	DevCli.touch({ root = workspace.root, ws = workspace.name }, function() end)
+end
+
 local function open_session(cx, name: string, path: string)
 	WorkspaceSessions.open(cx, { name = name, path = path }, navigation_options())
 end
@@ -100,7 +106,9 @@ local function effect(cx, kind: string, data)
 	elseif kind == "presence" then
 		WorkspaceSessions.show_open(cx, data, navigation_options())
 	elseif kind == "omp" then
-		WorkspaceSessions.start_agent(cx, data, navigation_options())
+		local opts = navigation_options()
+		opts.opened = touch
+		WorkspaceSessions.start_agent(cx, data, opts)
 	elseif kind == "git" then
 		local ok, err = pcall(function()
 			cx.git:open(data.path, { how = "tab" }):next(function(_, failure, c)
@@ -960,7 +968,7 @@ local function widget_menu(cx)
 end
 
 local function start_omp(cx, w)
-	WorkspaceSessions.start_agent(cx, w, { workspaces = widget_inventory })
+	WorkspaceSessions.start_agent(cx, w, { workspaces = widget_inventory, opened = touch })
 end
 
 tern.on("widget_action", function(ev, cx)

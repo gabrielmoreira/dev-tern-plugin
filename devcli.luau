@@ -564,6 +564,11 @@ local OPS: { [string]: Op } = {
 		end,
 	},
 
+	-- Marks `i.ws` as just used after the plugin opened it itself (dev 7+; older dev fails, which callers ignore).
+	touch = { argv = function(i)
+		return { "ws", "touch", i.ws }
+	end },
+
 	lock = { argv = function(i)
 		return { "ws", "lock", i.mount, "--ws", i.ws }
 	end },

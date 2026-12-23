@@ -1839,7 +1839,7 @@ function Store.dispatch(s, cx, act: string, value: any)
 	elseif act == "start" and value then
 		local w = Store.workspace(s, value)
 		if w then
-			env.effect(cx, "omp", { name = w.name, path = w.path })
+			env.effect(cx, "omp", { name = w.name, path = w.path, root = w.root })
 		end
 		return
 	elseif act == "copy" and value then
