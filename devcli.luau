@@ -301,6 +301,7 @@ type Op = {
 	tail: ((i: { [string]: any }) -> { string })?, -- after `--`, past dev's own flags (qmd options)
 	slow: (boolean | (i: { [string]: any }) -> boolean)?, -- network or worktree work: the long timeout
 	unrooted: boolean?, -- reads ~/.dev.toml, takes no --root
+	partial: ((data: any) -> boolean)?, -- on exit 1, whether stdout is still a whole answer worth showing
 	read: ((data: any, i: { [string]: any }) -> any)?, -- dev's JSON to the value the store gets; nil = bad shape
 }
 
@@ -668,10 +669,20 @@ local OPS: { [string]: Op } = {
 			end
 			return argv
 		end,
+		-- dev exits 1 when some mirror failed; the others were still synchronized.
+		partial = function(d)
+			return type(d.updated) == "table" and type(d.skipped) == "table"
+		end,
 		read = function(data)
 			local d = if type(data) == "table" then data else {}
-			local skipped, current = {}, 0
+			local skipped, current, unreachable = {}, 0, {}
+			for _, item in list(d.refreshFailures) do
+				local path = tostring(item.path or "?")
+				unreachable[path] = true
+				table.insert(skipped, { path = path, reason = tostring(item.reason or "could not fetch it") })
+			end
 			for _, item in list(d.skipped) do
+				if unreachable[tostring(item.path)] then continue end
 				if item.reason == "UP_TO_DATE" and item.code == nil then
 					current += 1
 				else
@@ -741,9 +752,15 @@ local OPS: { [string]: Op } = {
 
 	-- { status, root = { path, exists, hasDevDir }, tools = { { name, required, available, version } },
 	-- providerList = { { id, type, target, configured, credentialSource } }, messages }.
-	doctor = { argv = function()
-		return { "doctor" }
-	end },
+	doctor = {
+		argv = function()
+			return { "doctor" }
+		end,
+		-- A missing required tool exits 1, but the report is still a successful read.
+		partial = function(d)
+			return d.status == "error" and type(d.root) == "table" and type(d.tools) == "table"
+		end,
+	},
 
 	-- qmd search over the indexed mirrors: { { docid, score, file, line, title, snippet } }; `--full-path`
 	-- makes `file` a path on disk.
@@ -814,11 +831,10 @@ local function run(name: string, op: Op, input: { [string]: any }?, done: (Resul
 			local ok, err = pcall(ShellEnv.run, argv, options, function(result: ProcessResult, cx: any)
 				local answer = DevCli.decode(result)
 				if not answer.ok and answer.error.code == "ENOENT" then table.clear(shim_targets) end
-				-- Doctor reports missing required tools with exit1, but its report is still a successful read.
-				if name == "doctor" and result.status == 1 and not result.timed_out then
-					local parsed, report = pcall(tern.json.decode, result.stdout)
-					if parsed and type(report) == "table" and report.status == "error" and type(report.root) == "table" and type(report.tools) == "table" then
-						answer = { ok = true, value = report }
+				if op.partial and result.status == 1 and not result.timed_out then
+					local parsed, data = pcall(tern.json.decode, result.stdout)
+					if parsed and type(data) == "table" and op.partial(data) then
+						answer = { ok = true, value = data }
 					end
 				end
 				if answer.ok and op.read then

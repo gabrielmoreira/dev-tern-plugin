@@ -711,6 +711,12 @@ do
 	check("syncs that mirror by its source", has(argv, "mirror sync " .. tostring(m.sourceUrl)), argv)
 	check("sync one succeeds", s.failure == nil and s.notice and s.notice.tone == "success", serde.encode("json", { notice = s.notice, failure = s.failure and s.failure.error }))
 
+	fs.move(SRC, SRC .. "-gone")
+	click(s, "mirror.sync=" .. m.name)
+	Shim.settle()
+	fs.move(SRC .. "-gone", SRC)
+	check("an unreachable remote is reported, not done", s.failure == nil and s.notice and s.notice.tone == "warning" and has(s.notice.text, "1 skipped"), serde.encode("json", { notice = s.notice, failure = s.failure and s.failure.error }))
+
 	-- Remove its admin repository, as had happened in a real root.
 	local gitfile = fs.readFile(m.path .. "/.git")
 	local admin = string.match(gitfile, "gitdir:%s*(.-)[/\\]worktrees[/\\]")

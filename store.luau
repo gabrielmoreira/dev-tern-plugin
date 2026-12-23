@@ -1224,6 +1224,11 @@ local function mutate(s, cx, op: string, input, label: string, on_ok: (any, any)
 			on_ok(r.value, c)
 		else
 			fail(s, op, input, label, r.error)
+			-- One repository failing does not stop the rest, so the workspace may have changed.
+			if op == "update" and not input.dry_run then
+				s.env.effect(c, "refresh", {})
+				Store.refresh(s, c)
+			end
 		end
 		redraw(s, c)
 	end)
