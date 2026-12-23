@@ -996,7 +996,7 @@ function Store.refresh(s, cx, force: boolean?)
 			end
 		end
 	end
-	s.dev.roots(nil, step(function(roots, c1)
+	s.dev.roots({ root = s.root }, step(function(roots, c1)
 		s.roots = if roots.ok then roots.value else {}
 		s.roots_error = if roots.ok then nil else roots.error
 		-- dev accepts any root path, even a folder that is not a root, and answers with empty lists; so a

@@ -567,6 +567,25 @@ local OPS: { [string]: Op } = {
 		end,
 	},
 
+	-- Roots, the root in use and its workspaces in one process (dev snapshot, without mirrors or status: those are
+	-- slower and asked for on their own). Answered as the three reads it replaces; see DevCli.roots.
+	snapshot = {
+		argv = function()
+			return { "snapshot", "--sections", "roots,workspaces" }
+		end,
+		read = function(data)
+			if type(data) ~= "table" then return nil end
+			local failed = {}
+			for _, e in list(data.errors) do failed[tostring(e.section)] = true end
+			local root = data.root
+			return {
+				roots = if not failed.roots and type(data.roots) == "table" then list(data.roots) else nil,
+				current = if type(root) == "table" and type(root.path) == "string" then { root = root.path, source = root.source } else nil,
+				workspaces = if not failed.workspaces and type(data.workspaces) == "table" then list(data.workspaces) else nil,
+			}
+		end,
+	},
+
 	-- What this dev offers, as a set of feature names (dev capabilities, dev 7+). Older dev fails; see DevCli.features.
 	capabilities = { unrooted = true, argv = function()
 		return { "capabilities" }
@@ -809,6 +828,56 @@ for name, op in OPS do
 	DevCli[name] = function(input, done)
 		run(name, op, input, done)
 	end
+end
+
+-- A refresh reads roots, then the root in use, then its workspaces. With `snapshot`, `roots` reads all three in one
+-- process and keeps the other two here; the `current` and `workspaces` calls that follow for the same root take
+-- them instead of starting dev again: `current` asked about the same root (or the default), `workspaces` about the
+-- root it resolved to. Kept answers are used once, and only for a few seconds.
+local KEEP_MS = 10 * 1000
+local kept: { at: number, current: { root: string, answer: Result }?, workspaces: { root: string, answer: Result }? }? = nil
+
+local function same_root(path: any): string
+	local p = string.gsub(string.gsub(tostring(path or ""), "\\", "/"), "/+$", "")
+	return if tern.runtime.os == "windows" then string.lower(p) else p
+end
+
+local function take_kept(field: string, input: { [string]: any }?): Result?
+	local k = kept
+	local entry = k and k[field]
+	if not entry or tern.now() - k.at > KEEP_MS or entry.root ~= same_root(input and input.root) then return nil end
+	k[field] = nil
+	return entry.answer
+end
+
+function DevCli.roots(input: { [string]: any }?, done: (Result, any) -> ())
+	kept = nil
+	DevCli.features(function(have)
+		if not have.snapshot then return run("roots", OPS.roots, input, done) end
+		local root = input and input.root
+		run("snapshot", OPS.snapshot, { root = root }, function(r, cx)
+			local v = r.ok and r.value
+			if not (v and v.roots) then return run("roots", OPS.roots, input, done) end
+			kept = {
+				at = tern.now(),
+				current = v.current and { root = same_root(root), answer = { ok = true, value = v.current } },
+				workspaces = v.current and v.workspaces and { root = same_root(v.current.root), answer = { ok = true, value = v.workspaces } },
+			}
+			done({ ok = true, value = v.roots }, cx)
+		end)
+	end)
+end
+
+function DevCli.current(input: { [string]: any }?, done: (Result, any) -> ())
+	local answer = take_kept("current", input)
+	if answer then return done(answer, nil) end
+	run("current", OPS.current, input, done)
+end
+
+function DevCli.workspaces(input: { [string]: any }?, done: (Result, any) -> ())
+	local answer = take_kept("workspaces", input)
+	if answer then return done(answer, nil) end
+	run("workspaces", OPS.workspaces, input, done)
 end
 
 -- dev's feature set, asked once. A dev without `capabilities` (UNKNOWN_COMMAND) has none of them, and that answer is

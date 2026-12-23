@@ -275,6 +275,7 @@ end
 
 section("refresh reads the default root")
 local s, rec = new_store()
+local refresh_from = #Shim.runs
 Store.refresh(s, nil)
 check("loading set while dev runs", s.loading == true)
 Shim.settle()
@@ -296,6 +297,20 @@ check("refresh button present", actions(main)["refresh"])
 check("no duplicate sibling keys", #duplicate_keys(main) == 0, table.concat(duplicate_keys(main), ", "))
 check("sidebar view has no input node", not has_kind(main, "input"))
 check("redraws happened", rec.redraws > 0)
+do
+	-- roots, the root in use and its workspaces come from one dev snapshot; mirrors stay a call of their own.
+	local seen = {}
+	for i = refresh_from + 1, #Shim.runs do
+		local verb = Shim.runs[i][2]
+		seen[verb] = (seen[verb] or 0) + 1
+	end
+	if seen.snapshot then
+		check("one snapshot instead of roots, current and ls", seen.snapshot == 1 and not seen.roots and not seen.current and not seen.ls, serde.encode("json", seen))
+	else
+		check("a dev without snapshot is read the old way", seen.roots == 1 and seen.current == 1 and seen.ls == 1, serde.encode("json", seen))
+	end
+	check("mirrors are still read on their own", seen.mirror == 1, serde.encode("json", seen))
+end
 
 section("refresh button: forced, coalesced, and recovering from a plugin error")
 do
@@ -973,28 +988,32 @@ do
 		return out or { ok = false, error = { code = "NO_ANSWER", message = "the port never answered" } }
 	end
 	local have = settled(function(done) Dev.features(done) end)
-	check("dev lists the file reads", have["ws-files"] and have["mirror-files"] and have["ws-show"])
-
 	local path = ROOT_A .. "/ws/alpha-seed"
 	local scope = { root = ROOT_A, ws = "alpha-seed" }
-	-- Without Bun, so only dev can have answered.
-	local saved_exists = Shim.tern.fs.exists
-	Shim.tern.fs.exists = function(p)
-		local name = string.match(p, "([^/\\]+)$")
-		if name == "bun" or name == "bun.exe" then return false end
-		return saved_exists(p)
+	if not (have["ws-files"] and have["mirror-files"] and have["ws-show"]) then
+		-- An older dev: the navigator keeps reading through Bun.
+		local page = settled(function(done) Dev.read_dir(path, 0, scope, done) end)
+		check("a dev without ws files falls back to Bun", page.ok or page.error.code == "BUN_MISSING", page.error and page.error.code)
+	else
+		-- Without Bun, so only dev can have answered.
+		local saved_exists = Shim.tern.fs.exists
+		Shim.tern.fs.exists = function(p)
+			local name = string.match(p, "([^/\\]+)$")
+			if name == "bun" or name == "bun.exe" then return false end
+			return saved_exists(p)
+		end
+		local page = settled(function(done) Dev.read_dir(path, 0, scope, done) end)
+		local listed = {}
+		for _, e in (page.value and page.value.entries) or {} do listed[e.name] = e end
+		check("dev lists a workspace folder", page.ok and listed["ws.md"] and page.value.offset == 0, page.error and page.error.code)
+		local escape = settled(function(done) Dev.read_dir(TMP, 0, scope, done) end)
+		check("dev refuses a folder outside the workspace", not escape.ok and escape.error.code == "PATH_OUTSIDE_FOLDER", escape.error and escape.error.code)
+		local missing = settled(function(done) Dev.read_dir(path .. "/nope", 0, scope, done) end)
+		check("a folder that went away is ENOENT", not missing.ok and missing.error.code == "ENOENT", missing.error and missing.error.code)
+		local notes = settled(function(done) Dev.manifest(path, scope, done) end)
+		check("dev reads ws.md without frontmatter", notes.ok and type(notes.value.text) == "string" and not string.find(notes.value.text, "^%-%-%-"), notes.error and notes.error.code)
+		Shim.tern.fs.exists = saved_exists
 	end
-	local page = settled(function(done) Dev.read_dir(path, 0, scope, done) end)
-	local listed = {}
-	for _, e in (page.value and page.value.entries) or {} do listed[e.name] = e end
-	check("dev lists a workspace folder", page.ok and listed["ws.md"] and page.value.offset == 0, page.error and page.error.code)
-	local escape = settled(function(done) Dev.read_dir(TMP, 0, scope, done) end)
-	check("dev refuses a folder outside the workspace", not escape.ok and escape.error.code == "PATH_OUTSIDE_FOLDER", escape.error and escape.error.code)
-	local missing = settled(function(done) Dev.read_dir(path .. "/nope", 0, scope, done) end)
-	check("a folder that went away is ENOENT", not missing.ok and missing.error.code == "ENOENT", missing.error and missing.error.code)
-	local notes = settled(function(done) Dev.manifest(path, scope, done) end)
-	check("dev reads ws.md without frontmatter", notes.ok and type(notes.value.text) == "string" and not string.find(notes.value.text, "^%-%-%-"), notes.error and notes.error.code)
-	Shim.tern.fs.exists = saved_exists
 end
 
 -- Report -----------------------------------------------------------------------------------------------------
