@@ -824,9 +824,67 @@ local function run(name: string, op: Op, input: { [string]: any }?, done: (Resul
 	end)
 end
 
-for name, op in OPS do
+-- Reads that callers in this VM share while one is running: the window's own calls, and every block of the host
+-- (one store each). Halves are separate VMs and do not share; kv.json is the only bridge and caching there would
+-- rewrite it on each refresh.
+local SHARED = {
+	roots = true, current = true, workspaces = true, mirrors = true, status = true, worksets = true, workset = true,
+	labels = true, doctor = true, capabilities = true, snapshot = true, files_page = true, notes = true,
+}
+
+-- Bumped when anything else finishes here: a read started before a change must not answer a caller after it.
+local changes = 0
+local inflight: { [string]: { changes: number, stamp: any, waiters: { (Result, any) -> () } } } = {}
+
+-- Same op, same input: the input's plain fields in key order.
+local function call_key(name: string, input: { [string]: any }?): string
+	local keys = {}
+	for k, v in input or {} do
+		if type(v) ~= "table" and type(v) ~= "function" then table.insert(keys, tostring(k)) end
+	end
+	table.sort(keys)
+	local parts = { name }
+	for _, k in keys do table.insert(parts, k .. "=" .. tostring((input :: any)[k])) end
+	return table.concat(parts, "\0")
+end
+
+local function copy(value: any): any
+	if type(value) ~= "table" then return value end
+	local out = {}
+	for k, v in value do out[k] = copy(v) end
+	return out
+end
+
+-- Runs op `name`. A shared read joins the same read already running, when no change finished here and no other
+-- surface stamped one (kv "changed") since it started; each later caller gets its own copy, as stores sort and
+-- annotate what they get.
+local function call(name: string, input: { [string]: any }?, done: (Result, any) -> ())
+	local op = OPS[name]
+	if not SHARED[name] then
+		return run(name, op, input, function(r, cx)
+			changes += 1
+			done(r, cx)
+		end)
+	end
+	local key, stamp = call_key(name, input), tern.kv.get("changed")
+	local f = inflight[key]
+	if f and f.changes == changes and f.stamp == stamp then
+		table.insert(f.waiters, done)
+		return
+	end
+	f = { changes = changes, stamp = stamp, waiters = { done } }
+	inflight[key] = f
+	run(name, op, input, function(r, cx)
+		if inflight[key] == f then inflight[key] = nil end
+		for i, waiter in f.waiters do
+			waiter(if i == 1 then r else copy(r), cx)
+		end
+	end)
+end
+
+for name in OPS do
 	DevCli[name] = function(input, done)
-		run(name, op, input, done)
+		call(name, input, done)
 	end
 end
 
@@ -853,11 +911,11 @@ end
 function DevCli.roots(input: { [string]: any }?, done: (Result, any) -> ())
 	kept = nil
 	DevCli.features(function(have)
-		if not have.snapshot then return run("roots", OPS.roots, input, done) end
+		if not have.snapshot then return call("roots", input, done) end
 		local root = input and input.root
-		run("snapshot", OPS.snapshot, { root = root }, function(r, cx)
+		call("snapshot", { root = root }, function(r, cx)
 			local v = r.ok and r.value
-			if not (v and v.roots) then return run("roots", OPS.roots, input, done) end
+			if not (v and v.roots) then return call("roots", input, done) end
 			kept = {
 				at = tern.now(),
 				current = v.current and { root = same_root(root), answer = { ok = true, value = v.current } },
@@ -871,20 +929,20 @@ end
 function DevCli.current(input: { [string]: any }?, done: (Result, any) -> ())
 	local answer = take_kept("current", input)
 	if answer then return done(answer, nil) end
-	run("current", OPS.current, input, done)
+	call("current", input, done)
 end
 
 function DevCli.workspaces(input: { [string]: any }?, done: (Result, any) -> ())
 	local answer = take_kept("workspaces", input)
 	if answer then return done(answer, nil) end
-	run("workspaces", OPS.workspaces, input, done)
+	call("workspaces", input, done)
 end
 
 -- dev's feature set, asked once. A dev without `capabilities` (UNKNOWN_COMMAND) has none of them, and that answer is
 -- kept; any other failure answers an empty set without keeping it, so the next call asks again.
 function DevCli.features(done: ({ [string]: boolean }) -> ())
 	if features then return done(features) end
-	run("capabilities", OPS.capabilities, {}, function(r)
+	call("capabilities", {}, function(r)
 		if r.ok then
 			features = r.value
 		elseif r.error.code == "UNKNOWN_COMMAND" then

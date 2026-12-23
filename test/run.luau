@@ -312,6 +312,23 @@ do
 	check("mirrors are still read on their own", seen.mirror == 1, serde.encode("json", seen))
 end
 
+section("two stores in one VM share one refresh")
+do
+	local a, b = new_store(), new_store()
+	local from = #Shim.runs
+	Store.refresh(a, nil)
+	Store.refresh(b, nil)
+	Shim.settle()
+	local verbs = {}
+	for i = from + 1, #Shim.runs do
+		local verb = Shim.runs[i][2]
+		verbs[verb] = (verbs[verb] or 0) + 1
+	end
+	check("each read ran once for both", (verbs.snapshot or verbs.roots) == 1 and verbs.mirror == 1, serde.encode("json", verbs))
+	check("both stores loaded", names(a)["alpha-seed"] and names(b)["alpha-seed"])
+	check("each store got its own copy", a.workspaces ~= b.workspaces and a.workspaces[1] ~= b.workspaces[1])
+end
+
 section("refresh button: forced, coalesced, and recovering from a plugin error")
 do
 	local runs_before = #Shim.runs
