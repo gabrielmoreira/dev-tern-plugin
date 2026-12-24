@@ -272,6 +272,13 @@ local function pane_place(pane): string?
 	return if place == "" then nil else place
 end
 
+-- A new search starts its list over: from the first match, and short again.
+function Store.filtered(s)
+	s.cursor = nil
+	s.pages[s.screen] = 1
+	s.prs_ui.limit = PR_STEP
+end
+
 -- Attention before work in progress before idle, newest transition first even within one second.
 local AGENT_RANK = { working = 1, idle = 2 }
 function Store.agent_before(a, b)
@@ -1229,7 +1236,7 @@ PRS["prs.open"] = function(s, value) s.prs_ui.open = if s.prs_ui.open == value t
 PRS["prs.fold"] = function(s, value) toggle(s.prs_ui.shut, value) end
 PRS["prs.unfold"] = function(s, value) toggle(s.prs_ui.unfolded, value) end
 PRS["prs.more"] = function(s) s.prs_ui.limit += PR_STEP end
-PRS["prs.project"] = function(s, value) s.prs_ui.project, s.prs_ui.open = value, nil end
+PRS["prs.project"] = function(s, value) s.prs_ui.project, s.prs_ui.open, s.prs_ui.limit = value, nil, PR_STEP end
 PRS["prs.later"] = function(s, value)
 	toggle(s.prs_ui.later, value)
 	s.prs_ui.open = nil

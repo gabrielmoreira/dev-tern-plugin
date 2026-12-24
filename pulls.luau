@@ -10,6 +10,10 @@ local ui = tern.ui
 local DAY = 86400
 local OLD = 90 -- days after which an open pull request counts as gone quiet
 local STEP = 40 -- rows a timeline adds each time
+-- Tern stops a panel that draws too much. A row is about 15 elements; 240 rows with the project picker open over
+-- them (about 4500) was already too many, so these keep the largest screen near half of that.
+local FIRST_ROWS, MAX_ROWS = 80, 120 -- rows of any list at first, and however often "Show more" is pressed
+local MAX_CHOICES = 50 -- projects in the picker; the ones already picked and the followed ones come first
 local FRESH = 30 -- days a pull request counts as new in a project's row
 
 return function(View)
@@ -447,6 +451,24 @@ return function(View)
 		return PERIODS[#PERIODS][2]
 	end
 
+	local function more(label: string)
+		return with(ui.row({ ui.node("icon", { name = "chev", small = true }), text(label, "cut") }), {
+			class = "more", key = "more", actions = { click = "prs.more" },
+		})
+	end
+
+	-- Cuts what `out` holds after its first `base` nodes to the rows this list may show, and says that there is more.
+	local function bounded_rows(s, out, base: number)
+		local rows = math.min(FIRST_ROWS + s.prs_ui.limit - STEP, MAX_ROWS)
+		local last = base + rows
+		if #out <= last then return end
+		-- A heading with nothing below it says nothing.
+		while last > base and string.find(out[last].p.class or "", "^pgroup") do last -= 1 end
+		for i = #out, last + 1, -1 do out[i] = nil end
+		table.insert(out, if rows < MAX_ROWS then more("Show more")
+			else with(ui.col({ View.hint("Search or choose a project to see the rest.") }), { class = "inset" }))
+	end
+
 	-- Newest first under dates. `limit` nil shows all of them.
 	local function timeline(s, out, rows, limit: number?)
 		local list, bots = {}, 0
@@ -466,9 +488,7 @@ return function(View)
 			table.insert(out, row(s, x, true))
 		end
 		if #list > shown then
-			table.insert(out, with(ui.row({ ui.node("icon", { name = "chev", small = true }), text(string.format("Show %d more of %d", math.min(STEP, #list - shown), #list - shown), "cut") }), {
-				class = "more", key = "more", actions = { click = "prs.more" },
-			}))
+			table.insert(out, more(string.format("Show %d more of %d", math.min(STEP, #list - shown), #list - shown)))
 		end
 		if bots > 0 then table.insert(out, unfold("bots", tostring(bots) .. " from bots")) end
 	end
@@ -563,6 +583,7 @@ return function(View)
 				tag(p, "s"), name_of(p.name, "project"), text((if p.gh then "GitHub, " else "") .. p.org, "cut org"), text(tostring(#b.list), "side n"),
 			}), { class = "pgroup", key = "group:" .. p.key, title = where_text(p) .. "\nClick for all of it", actions = { click = act("prs.project", p.key) } }))
 			tidy(s, out, b.list, p.key, false, 4)
+			if #out > 2 * MAX_ROWS then break end -- never drawn
 		end
 	end
 
@@ -644,6 +665,7 @@ return function(View)
 			blocks(s, out, Pulls.rows(s, u.scope))
 		end
 		if #out == before then table.insert(out, nothing(s)) end
+		bounded_rows(s, out, before)
 		return out
 	end
 
@@ -657,7 +679,11 @@ return function(View)
 		for i, p in list do place[p] = i + (if u.top[p.key] then 0 elseif follow[p.key] then 10000 else 20000) end
 		table.sort(list, function(a, b) return place[a] < place[b] end)
 		local rows = {}
-		for _, p in list do
+		for i, p in list do
+			if i > MAX_CHOICES then
+				table.insert(rows, View.hint(tostring(#list - MAX_CHOICES) .. " more. Type a name to find them."))
+				break
+			end
 			local on = u.picked[p.key] == true
 			table.insert(rows, with(ui.row({
 				with(ui.row({ if on then ui.node("icon", { name = "check", small = true }) else nil }), { class = "tickbox" .. (if on then " on" else "") }),

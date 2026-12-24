@@ -196,4 +196,50 @@ local function solid(node)
 end
 two.prs_ui.picking = true
 for _, one in { s, t, line, two, old_dev } do solid(View.render(one, { projects = field })) end
+
+-- Tern stops a panel that draws too much. `size` also counts pieces of text, so it reads higher than Tern's own
+-- element count: the largest screen allowed here is about 2300 there, and about 4500 there was too many.
+do
+	local crowd = {}
+	for i = 1, 4300 do
+		local p = i % 207
+		crowd[i] = pr(i % 200, { title = "fix number " .. i, tenant = "dev.azure.com/org" .. p % 9, project = "a-long-project-name-" .. p, repository = "repo-" .. i % 5 })
+	end
+	local function size(node): number
+		if type(node) ~= "table" then return 0 end
+		local total = 1 + #((node.p or {}).spans or {})
+		for _, child in node.c or {} do total += size(child) end
+		return total
+	end
+	local function drawn(s, opts)
+		local main, layer = View.render(s, opts or {})
+		return size(main) + size(layer), main
+	end
+	local big = state({}, crowd)
+	Store.dispatch(big, nil, "prs.scope", "all")
+	for _, by in { "todo", "when" } do
+		Store.dispatch(big, nil, "prs.by", by)
+		for _, words_typed in { "", "f", "fix", "repo-1" } do
+			big.filter = words_typed
+			local total = drawn(big)
+			assert(total < 2500, by .. " '" .. words_typed .. "' draws " .. total)
+		end
+	end
+	Store.dispatch(big, nil, "prs.by", "todo")
+	big.filter = "fix"
+	local _, before = drawn(big)
+	Store.dispatch(big, nil, "prs.more", nil)
+	local _, after = drawn(big)
+	assert(#each(after, "pull") > #each(before, "pull"), "Show more shows more")
+	for _ = 1, 100 do Store.dispatch(big, nil, "prs.more", nil) end
+	local _, full = drawn(big)
+	assert(string.find(words(full), "to see the rest", 1, true), "The end of the list says that it is not the end")
+	Store.dispatch(big, nil, "prs.picker", "open")
+	for _, by in { "todo", "when" } do
+		Store.dispatch(big, nil, "prs.by", by)
+		for _ = 1, 100 do Store.dispatch(big, nil, "prs.more", nil) end
+		local total = drawn(big, { projects = field })
+		assert(total < 4000, "The longest list with the picker over it: " .. total)
+	end
+end
 print("pulls passed")

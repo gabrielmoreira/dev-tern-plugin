@@ -434,9 +434,7 @@ Panel = {
 			f.text = text
 			Forms.changed(state, key)
 			if key == "f_filter" then
-				-- A new filter starts the selection over at the first match.
-				s.cursor = nil
-				s.pages[s.screen] = 1
+				Store.filtered(s)
 			end
 			-- What the form shows hangs on the text (Create enabled, the name-taken notice): draw it again.
 			cx:render()
