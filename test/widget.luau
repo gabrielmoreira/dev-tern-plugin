@@ -317,99 +317,150 @@ test("the widget toggles immediately while CLI inventory is still pending", func
 		"Another widget click must show exactly one docked navigator")
 end)
 
--- Popup mode: the companion package draws; devcli owns the data and every action.
-local DATA = base .. "/.local/it-popup-" .. tostring(os.time())
-Shim.tern.plugin.data = DATA
-local fs = Shim.tern.fs
-local function companion(installed)
-	fs.remove(DATA)
-	fs.mkdir(DATA .. "/popover")
-	fs.mkdir(DATA .. "/companion")
-	if installed then fs.write(DATA .. "/companion/plugin.toml", "id = \"devcli-popover\"\n") end
-	fs.write(DATA .. "/popover/companion.json", Shim.tern.json.encode({ protocol = 1, dir = DATA .. "/companion" }))
+-- Popup mode: this package's own [ui.popover] bundle, mounted over the status bar.
+local mounts, updates = {}, {}
+Shim.tern.ui.mount = function(id, spec) mounts[id] = spec end
+Shim.tern.ui.update = function(id, model)
+	assert(mounts[id], "update for an unknown mount")
+	table.insert(updates, model)
+end
+Shim.tern.ui.unmount = function(id)
+	local had = mounts[id] ~= nil
+	mounts[id] = nil
+	return had
 end
 local function click(cx)
 	local id = string.match(Shim.widgets.dev.render(nil).command, "^plugin%.devcli%.(.+)$")
 	Shim.commands[id].run(cx)
 end
-local function written()
-	local ok, text = pcall(fs.read, DATA .. "/popover/model.json")
-	assert(ok, "The popup click did not write a model for the companion")
-	return Shim.tern.json.decode(text)
+local function send(cx, ev, value)
+	local _, spec = next(mounts)
+	spec.event(table.freeze({ key = "f_filter", ev = ev, value = value }), cx)
 end
-local function request(act, id)
-	fs.write(DATA .. "/popover/request.json", Shim.tern.json.encode({ protocol = 1, act = act, id = id }))
-	Shim.commands.popover_request.run(Shim.cx)
+local function drawn(model)
+	local rows, actions, texts = {}, {}, {}
+	local function walk(n)
+		local p = n.p or {}
+		if type(p.key) == "string" and string.sub(p.key, 1, 3) == "ws:" then table.insert(rows, string.sub(p.key, 4)) end
+		if p.actions and p.actions.click then actions[p.actions.click] = true end
+		for _, span in p.spans or {} do table.insert(texts, span.t or "") end
+		for _, child in n.c or {} do walk(child) end
+	end
+	walk(model.main)
+	return rows, actions, table.concat(texts, "\n")
 end
-
-test("a popup click hands the companion a versioned model instead of opening a block", function()
-	companion(true)
+local function popup_world()
 	local cx, state = world()
 	Shim.cx, Shim.kv.sidebar, Shim.kv.surface, Shim.kv.widget_click = cx, false, nil, nil
+	table.clear(mounts)
+	menu(cx)
+	return cx, state
+end
+
+test("a widget click opens the popup with every root's workspaces, a second click closes it", function()
+	local cx, state = popup_world()
 	table.insert(state.panes, { pane = 201, tab = 20, kind = "agent", cwd = beta.path })
 	cx.agents = { list = function() return { { pane = 201, state = "waiting_input", command = "omp" } } end }
-	menu(cx)
 	for _, handler in Shim.handlers.agent_state do handler({ pane = 201, old = "working", new = "waiting_input" }, cx) end
 	Shim.settle()
 	click(cx)
-	assert(cx.record.actions[1] == "plugin.devcli-popover.toggle", "The click must ask the companion to show the popup")
-	assert(next(cx.native_panes) == nil and Shim.kv.sidebar == false, "Popup mode must not open the dev block")
-	local file = written()
-	assert(file.protocol == 1 and file.model.sort == "activity", "The model must carry its protocol version")
-	local first = file.model.groups[1]
-	assert(first.title == "Needs attention · 1" and first.rows[1].name == "alpha", "Attention leads the popup")
-	local agent = first.rows[1].agents[1]
-	assert(agent and agent.status == "Waiting" and agent.age == "<1m", "Agents carry status and age")
-	local names = {}
-	for _, group in file.model.groups do for _, row in group.rows do table.insert(names, row.name) end end
-	assert(#names == 4, "Every registered workspace reaches the popup")
+	local _, spec = next(mounts)
+	assert(spec and spec.slot == "statusbar.popover" and spec.ui == "popover", "The popup mounts over the status bar")
+	assert(next(cx.native_panes) == nil and Shim.kv.sidebar == false, "The popup must not open the dev block")
+	local rows, _, text = drawn(spec.model)
+	assert(#rows == 4, "Every registered workspace reaches the popup")
+	assert(string.find(text, "Needs you", 1, true) and string.find(text, "Waiting for input", 1, true), "The agent that waits is named")
+	assert(spec.model.popover and spec.model.focus.key == "f_filter", "The popup takes the keyboard into its filter")
+	click(cx)
+	assert(next(mounts) == nil and Shim.kv.sidebar == false, "The second click closes it and opens nothing")
 end)
 
-test("popup requests act through devcli and keep the popup current", function()
-	companion(true)
-	local cx, state = world()
-	Shim.cx, Shim.kv.sidebar, Shim.kv.surface, Shim.kv.widget_click = cx, false, nil, nil
-	menu(cx)
+test("typing filters, and an answer says how many edits it has heard", function()
+	local cx = popup_world()
 	click(cx)
-	local row
-	for _, group in written().model.groups do
-		for _, r in group.rows do if r.observed and r.root == "/widget-extra" then row = r end end
+	send(cx, "input:1", "not")
+	send(cx, "input:2", "not-obs")
+	local model = updates[#updates]
+	local rows = drawn(model)
+	assert(#rows == 1, "Only the matching workspace stays")
+	local field
+	local function walk(n) if n.p and n.p.key == "f_filter" then field = n.p end for _, c in n.c or {} do walk(c) end end
+	walk(model.main)
+	assert(field.text == "not-obs" and field.n == 2, "The bundle needs the count to keep what was typed since")
+	send(cx, "input:3", "nothing like it")
+	assert(#(drawn(updates[#updates])) == 0, "No match leaves no stale rows")
+	local before = #updates
+	send(cx, "key", "enter")
+	assert(next(mounts) ~= nil and #updates == before, "Return without a match does nothing")
+	click(cx)
+end)
+
+test("Go to closes the popup and focuses the existing destination on another root", function()
+	local cx, state = popup_world()
+	click(cx)
+	local _, spec = next(mounts)
+	local id
+	local function walk(n)
+		local p = n.p or {}
+		if string.find(tostring(p.title), beta.path, 1, true) and string.sub(tostring(p.key), 1, 3) == "ws:" then id = string.sub(p.key, 4) end
+		for _, child in n.c or {} do walk(child) end
 	end
-	assert(row, "The observed workspace on the other root has a row")
-	request("go", row.id)
+	walk(spec.model.main)
+	local _, actions = drawn(spec.model)
+	assert(id and actions["presence=" .. id], "The observed workspace on the other root offers Go to")
+	send(cx, "action", "presence=" .. id)
+	assert(next(mounts) == nil, "The destination takes over from the popup")
 	assert(state.current == 2 and state.focused == 200, "Go to must focus the existing destination")
-	click(cx)
-	request("sort", "name")
-	assert(Shim.kv.workspace_sort == "name" and written().model.sort == "name", "Sort is devcli's shared preference")
-	assert(cx.record.actions[#cx.record.actions] == "plugin.devcli-popover.refresh", "An open popup is refreshed")
-	request("panel", "")
-	local shown = next(cx.native_panes)
-	assert(shown and cx.native_panes[shown].info.tab == 20 and Shim.kv.sidebar == true, "Open dev shows the full dev UI in the current tab")
-	request("panel", "")
-	assert(cx.native_panes[shown] and Shim.kv.sidebar == true, "Open dev from the popup never hides dev")
-	local before = #cx.record.actions
-	fs.write(DATA .. "/popover/request.json", Shim.tern.json.encode({ protocol = 2, act = "panel" }))
-	Shim.commands.popover_request.run(cx)
-	assert(#cx.record.actions == before, "A request from another protocol version is ignored")
-	Shim.kv.workspace_sort = nil
 end)
 
-test("without an installed companion a popup click opens dev", function()
-	companion(false)
-	local cx = world()
-	Shim.cx, Shim.kv.sidebar, Shim.kv.surface, Shim.kv.widget_click = cx, false, nil, nil
+test("the order chosen in the popup is dev's own preference and keeps the popup open", function()
+	local cx = popup_world()
 	click(cx)
-	assert(#cx.record.actions == 0 and Shim.kv.sidebar == true, "A removed companion must fall back to the sidebar")
+	send(cx, "action", "ws.sort=name")
+	assert(Shim.kv.workspace_sort == "name" and next(mounts) ~= nil, "Sort is shared with the panel")
+	local rows = drawn(updates[#updates])
+	assert(#rows == 4, "Another order hides nothing")
+	Shim.kv.workspace_sort = nil
 	click(cx)
+end)
+
+test("Open dev from the popup shows dev and never hides it", function()
+	local cx = popup_world()
+	click(cx)
+	send(cx, "action", "panel")
+	local shown = next(cx.native_panes)
+	assert(shown and Shim.kv.sidebar == true and next(mounts) == nil, "Open dev shows the full dev")
+	click(cx)
+	send(cx, "action", "panel")
+	assert(cx.native_panes[shown] and Shim.kv.sidebar == true, "Asking again keeps it")
+end)
+
+test("a dismissed popup opens again on the next click", function()
+	local cx = popup_world()
+	click(cx)
+	local id, spec = next(mounts)
+	mounts[id] = nil
+	spec.closed("dismissed", nil, cx)
+	click(cx)
+	assert(next(mounts) ~= nil, "Escape or a press outside must not eat the next click")
+	click(cx)
+end)
+
+test("without popup support a click opens dev", function()
+	local cx = popup_world()
+	local mount = Shim.tern.ui.mount
+	Shim.tern.ui.mount = function() error("unknown slot") end
+	click(cx)
+	Shim.tern.ui.mount = mount
+	assert(next(mounts) == nil and Shim.kv.sidebar == true, "The click must still do something")
 end)
 
 test("the click can open dev directly, as a panel or floating", function()
-	companion(true)
-	local cx = world()
-	Shim.cx, Shim.kv.sidebar, Shim.kv.surface, Shim.kv.widget_click = cx, false, "panel", "open"
+	local cx = popup_world()
+	Shim.kv.surface, Shim.kv.widget_click = "panel", "open"
 	click(cx)
 	local pane = next(cx.native_panes)
-	assert(pane and #cx.record.actions == 0 and Shim.kv.sidebar == false, "Open mode shows the panel")
+	assert(pane and next(mounts) == nil and Shim.kv.sidebar == false, "Open mode shows the panel")
 	cx.layout:close(pane)
 	Shim.kv.surface = "floating"
 	click(cx)
@@ -423,5 +474,4 @@ test("the click can open dev directly, as a panel or floating", function()
 	Shim.kv.surface, Shim.kv.widget_click = nil, nil
 end)
 
-fs.remove(DATA)
 assert(failures == 0, tostring(failures) .. " widget scenarios failed")

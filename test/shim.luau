@@ -293,6 +293,8 @@ Shim.tern = {
 	end,
 	bind = function() end,
 	on = function(name, fn)
+		-- Loading the host half again replaces it, and Tern drops the old one's hooks with it.
+		if name == "message" then Shim.handlers[name] = nil end
 		Shim.handlers[name] = Shim.handlers[name] or {}
 		table.insert(Shim.handlers[name], fn)
 	end,
@@ -353,11 +355,13 @@ function Shim.settle(limit_s: number?)
 	end
 end
 
+-- Pane ids are unique across windows, as on a real host.
+local next_pane = 100
+
 -- A fake WindowCx recording what the plugin asks the window to do.
 function Shim.window_cx()
 	local cx = { record = { toasts = {}, copies = {}, sessions = {}, switched = {}, git = {}, blocks = {}, opened = {}, closed = {}, docs = {} } }
 	local canvases = {}
-	local next_pane = 100
 	cx.canvases = canvases
 	cx.native_panes = {}
 	cx.record.events, cx.record.moves, cx.record.parked, cx.record.actions, cx.record.floats = {}, {}, {}, {}, {}
@@ -408,11 +412,8 @@ function Shim.window_cx()
 		end,
 	}
 	cx.session.tabs = function() return { { id = cx.tab or 7, session = 1 } } end
-	cx.session.event = function(_, pane, event)
-		table.insert(cx.record.events, { pane = pane, event = event })
-		local entry = cx.native_panes[pane]
-		if entry and entry.def and entry.state then entry.def.event(entry.state, event, entry.cx) end
-	end
+	-- In Tern this returns as if it worked and reaches nobody when the block is drawn by a UI bundle.
+	cx.session.event = function() error("session:event reaches no UI bundle; use cx.hosts:send") end
 	cx.layout = {
 		close = function(_, pane)
 			canvases[pane] = nil
@@ -431,12 +432,7 @@ function Shim.window_cx()
 		if entry then entry.info.tab = cx.tab or 7 end
 		return true
 	end
-	cx.layout.resize = function(_, pane, _dir, cells)
-		local entry = cx.native_panes[pane]
-		if not entry or not entry.state or not entry.def.resize then return false end
-		entry.def.resize(entry.state, (entry.state.cols or 80) + cells, 30, entry.cx)
-		return true
-	end
+	cx.layout.resize = function() return false end
 	cx.layout.park = function(_, pane)
 		local entry = cx.native_panes[pane]
 		if entry then entry.info.parked, entry.info.tab = true, nil end
@@ -489,6 +485,18 @@ function Shim.window_cx()
 			end,
 		}
 	end
+	-- The window half's message to the host half: JSON both ways, the first answer other than nil counts.
+	cx.hosts = {
+		send = function(_, _host, data)
+			local heard = Shim.tern.json.decode(Shim.tern.json.encode(data))
+			table.insert(cx.record.events, heard)
+			for _, handler in Shim.handlers.message or {} do
+				local answer = handler({ data = heard, reply = function() end }, cx)
+				if answer ~= nil then return settled(answer, nil) end
+			end
+			return settled(nil, "nothing listens")
+		end,
+	}
 	-- Documents like Tern's: an opened file gets a live buffer; read/write go to the buffer when open (unsaved
 	-- until save) and to disk otherwise.
 	cx.docs = {
@@ -559,7 +567,7 @@ function Shim.window_cx()
 		table.insert(Shim.panes, entry.info)
 		local block_cx = { pane = pane, frame = function() end }
 		function block_cx:render()
-			if entry.state then entry.view = def.view(entry.state, self) end
+			if entry.state then entry.model = def.model(entry.state, self) end
 		end
 		function block_cx:open(url)
 			if Shim.route then Shim.route({ url = url, pane = pane }, cx) end
@@ -569,7 +577,6 @@ function Shim.window_cx()
 		entry.cx = block_cx
 		if def then
 			entry.state = def.init(block_cx, args or {}, nil)
-			if def.resize then def.resize(entry.state, 80, 30, block_cx) end
 			block_cx:render()
 		end
 		return pane

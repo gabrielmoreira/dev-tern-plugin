@@ -97,13 +97,10 @@ print("workspace pages and stable order passed")
 
 local chrome = new_state()
 chrome.workspaces = inventory(3)
-local _, tree = render_walk(chrome, { filter = { k = "input", p = { key = "f_filter" } } })
+local _, tree = render_walk(chrome, { filter = Shim.tern.ui.node("input", { key = "f_filter" }) })
 assert(tree.body_roles == 1, "Exactly one region scrolls")
 assert(tree.fixed["devcli.header"] ~= nil and tree.fixed["f_filter"] ~= nil, "Toolbar and filter must stay outside the scrolling body")
 assert(next(tree.scrolled) == nil, "Toolbar and filter must not scroll with the inventory")
-local direct = false
-for _, child in tree.main.c or {} do if child.p and child.p.key == "f_filter" then direct = true end end
-assert(direct and tree.main.p.key == "root", "The native filter stays a direct child of the root")
 print("fixed chrome passed")
 
 local prs = new_state()
@@ -125,11 +122,10 @@ assert(#View.filtered(mirrors, "mirrors") == 1 and View.filtered(mirrors, "mirro
 print("collection search passed")
 
 local function collect(node, out)
-	out = out or { actions = {}, md = {}, kinds = {} }
+	out = out or { actions = {}, kinds = {} }
 	if type(node) ~= "table" then return out end
 	local p = node.p or {}
 	if p.actions and p.actions.click then out.actions[p.actions.click] = true end
-	if node.k == "md" then table.insert(out.md, p.text) end
 	out.kinds[node.k] = true
 	for _, child in node.c or {} do collect(child, out) end
 	return out
@@ -159,21 +155,23 @@ assert(overview.actions["ws.tab=repositories"] and overview.actions["ws.tab=file
 assert(not overview.actions["files.toggle=/w/task/src"] and overview.kinds.md, "Overview shows Markdown notes, while file navigation stays in Files")
 assert(overview.actions["open=task"] and overview.actions["start=task"] and not overview.actions["presence=task"], "Do not offer Go to without a known destination")
 assert(not overview.actions["update=task"] and not overview.actions["add=task"] and not overview.actions["check=task"], "Repository operations belong with repositories")
-Store.dispatch(detail, nil, "ws.more", nil)
-local more = collect((View.render(detail, {})))
-assert(more.actions["describe=task"] and more.actions["manifest=task"] and more.actions.settings, "More must expose both workspace editors and preferences")
+assert(overview.actions["describe=task"] and overview.actions["manifest=task"] and overview.actions.settings, "The overview must expose both workspace editors and preferences")
 Store.dispatch(detail, nil, "ws.tab", "repositories")
 local repos = collect((View.render(detail, {})))
-assert(repos.actions["update=task"] and repos.actions["add=task"] and repos.actions["check=task"] and not repos.actions["describe=task"], "Changing tabs must dismiss More and show repository controls")
+assert(repos.actions["update=task"] and repos.actions["add=task"] and repos.actions["check=task"], "The Repositories tab shows the repository controls")
 Store.dispatch(detail, nil, "ws.tab", "overview")
-local main_tree = View.render(detail, {})
 local fixed_chrome = {}
-for _, child in main_tree.c or {} do
-	if child.p and (child.p.role == "devcli.workspace-actions" or child.p.role == "devcli.workspace-tabs") then fixed_chrome[child.p.role] = true end
+local function outside_body(node)
+	local role = (node.p or {}).role
+	if role == "devcli.body" then return end
+	if role then fixed_chrome[role] = true end
+	for _, child in node.c or {} do outside_body(child) end
 end
+outside_body((View.render(detail, {})))
 assert(fixed_chrome["devcli.workspace-actions"] and fixed_chrome["devcli.workspace-tabs"], "The workspace action bar and tabs sit outside the scrolling body")
-local opened = collect((View.render(detail, {})))
-local notes = table.concat(opened.md, "\n")
+local drawn = { leaves = {} }
+View.render(detail, drawn)
+local notes = drawn.leaves.notes.text
 assert(string.find(notes, "Ship the ledger", 1, true) and string.find(notes, "End of workspace notes.", 1, true) and not string.find(notes, "version: 1", 1, true), "Overview keeps the complete notes body and drops YAML front matter")
 detail.workspace_tabs = { task = "files" }
 local seen_ws = collect((View.render(detail, {})))

@@ -61,7 +61,7 @@ end)
 
 test("the list groups observed workspaces without calling the rest closed", function()
 	local rows, text = inspect(state())
-	assert(rows.zulu and rows.alpha and string.find(text, "Other workspaces", 1, true))
+	assert(rows.zulu and rows.alpha and string.find(text, "Open in Tern", 1, true) and string.find(text, "Not open", 1, true))
 	assert(not string.find(string.lower(text), "closed", 1, true), "Incomplete coverage cannot label workspaces closed")
 end)
 
@@ -92,7 +92,7 @@ test("workspace names reach layout intact instead of being cut at a fixed length
 	local rows = inspect(s)
 	local names = {}
 	local function walk(n)
-		if n.p and n.p.role == "devcli.ws-name" then for _, span in n.p.spans or {} do table.insert(names, span.t) end end
+		if n.p and n.p.class == "item-title cut" then for _, span in n.p.spans or {} do table.insert(names, span.t) end end
 		for _, c in n.c or {} do walk(c) end
 	end
 	walk(rows[name])
@@ -102,7 +102,7 @@ end)
 test("unobserved rows offer a real destination, not a question mark", function()
 	local _, _, actions = inspect(state())
 	assert(actions["open=alpha"] and not actions["presence=alpha"], "An unseen workspace should open the session picker")
-	assert(actions["presence=zulu"].p.text == "Go to", "An observed workspace should offer its existing tabs")
+	assert(string.find(actions["presence=zulu"].p.title, "^Go to\n"), "An observed workspace should offer its existing tabs")
 end)
 
 test("activity groups sort before paging and retain truthful filtered counts", function()
@@ -122,31 +122,30 @@ test("activity groups sort before paging and retain truthful filtered counts", f
 	add("app", 114, "working")
 	assert(table.concat(View.order(s), ",") == "web,api,ops,app,zulu,alpha")
 	local _, text = inspect(s)
-	for _, part in { "Needs attention · 2", "Working · 2", "OMP · Waiting for input", "OMP · Finished", "2m ago", "4m ago" } do
+	for _, part in { "Needs you", "\nWorking\n", "OMP\n  Waiting for input\n<1m", "OMP\n  Finished\n2m", "OMP\n  Working\n4m" } do
 		assert(string.find(text, part, 1, true), part)
 	end
-	assert(not string.find(text, "0s ago", 1, true), "Do not date a preexisting snapshot")
-	Store.dispatch(s, nil, "ws.sort", nil)
+	assert(not string.find(text, "Working\n0", 1, true) and not string.find(text, "Working\n<1m", 1, true), "Do not date a preexisting snapshot")
 	local _, _, choices = inspect(s)
-	assert(choices["ws.sort=name"] and choices["ws.sort=created"] and choices["ws.sort=activity"])
+	assert(choices["ws.sort=name"] and choices["ws.sort=created"] and choices["ws.sort=recent"] and choices["ws.sort=status"])
 	Store.dispatch(s, nil, "ws.sort", "name")
 	assert(table.concat(View.order(s), ",") == "alpha,api,app,ops,web,zulu")
 	Store.dispatch(s, nil, "ws.sort", "created")
 	assert(table.concat(View.order(s), ",") == "api,alpha,web,app,ops,zulu")
 	local _, flat = inspect(s)
-	assert(not string.find(flat, "Needs attention ·", 1, true) and string.find(flat, "OMP · Finished", 1, true))
-	Store.dispatch(s, nil, "ws.sort", "activity")
+	assert(not string.find(flat, "Needs you", 1, true) and string.find(flat, "OMP\n  Finished", 1, true))
+	Store.dispatch(s, nil, "ws.sort", "status")
 	s.filter = "web"
 	local _, filtered = inspect(s)
-	assert(string.find(filtered, "Needs attention · 1", 1, true) and not string.find(filtered, "Working ·", 1, true))
+	assert(string.find(filtered, "1 of 6 workspaces", 1, true) and string.find(filtered, "Needs you", 1, true) and not string.find(filtered, "\nWorking\n", 1, true))
 end)
 
-test("agent ages give exact minutes and approximate hours and days", function()
+test("agent ages give whole minutes, then rounded hours and days", function()
 	local now = os.time()
 	local cases = {
 		{ 0, "<1m" }, { 59, "<1m" }, { 60, "1m" }, { 59 * 60 + 59, "59m" },
-		{ 3600, "~1h" }, { 3 * 3600 + 29 * 60, "~3h" }, { 3 * 3600 + 50 * 60, "~4h" },
-		{ 23 * 3600 + 40 * 60, "~1d" }, { 2 * 86400 + 3600, "~2d" },
+		{ 3600, "1h" }, { 3 * 3600 + 29 * 60, "3h" }, { 3 * 3600 + 50 * 60, "4h" },
+		{ 23 * 3600 + 40 * 60, "1d" }, { 2 * 86400 + 3600, "2d" },
 	}
 	for _, case in cases do
 		local got = View.agent_age(now - case[1])
@@ -160,7 +159,7 @@ test("agent ages give exact minutes and approximate hours and days", function()
 		agent = { state = "working", name = "OMP", at = now - (3 * 3600 + 50 * 60) },
 	})
 	local _, text = inspect(s)
-	assert(string.find(text, "~4h ago", 1, true), "The panel shows the same age as the popup")
+	assert(string.find(text, "Working\n4h", 1, true), "The row shows how long the agent has been in its state")
 end)
 
 process.exit(if failed == 0 then 0 else 1)

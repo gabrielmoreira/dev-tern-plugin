@@ -49,6 +49,29 @@ do
 	assert(s.catalog[1].url == "https://example.test/Repo")
 end
 
+-- Only a successful read may say that a root has none.
+do
+	local View = Shim.load(root .. "/view.luau")
+	local function screen(s)
+		return Shim.tern.json.encode(View.render(s, {}))
+	end
+	local d = fake()
+	local s = new_store(d)
+	Store.dispatch(s, nil, "worksets")
+	assert(string.find(screen(s), "Reading worksets", 1, true) and not string.find(screen(s), "No worksets yet", 1, true),
+		"Worksets must not claim to be empty before they were read")
+	reject(last(d, "worksets"), "OFFLINE")
+	assert(string.find(screen(s), "Could not read worksets", 1, true) and not string.find(screen(s), "No worksets yet", 1, true),
+		"A failed read must not claim there are no worksets")
+	Store.dispatch(s, nil, "worksets.refresh")
+	answer(last(d, "worksets"), {})
+	assert(string.find(screen(s), "No worksets yet", 1, true), "A successful empty read says so")
+	s.screen, s.mirrors, s.loading = "mirrors", {}, false
+	s.mirrors_error = { code = "OFFLINE", message = "OFFLINE" }
+	assert(string.find(screen(s), "Could not refresh mirrors", 1, true) and not string.find(screen(s), "No mirrors in this root", 1, true),
+		"A failed mirror read must not claim there are no mirrors")
+end
+
 -- Same-name normalized cached records remain distinct by full URL identity.
 do
 	local d, s = fake(), nil

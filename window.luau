@@ -13,9 +13,7 @@ local Popup = require("./popup")
 local OWNER = tern.plugin.id
 local PANEL_RATIO = 0.24
 local SIDEBAR_COLS = 46
-local width_requests = {}
-local preferred_widths = {}
-local width_serial = 0
+local chosen_widths = {} -- [navigator key] = share of the tab the user dragged the sidebar to
 local sidebar_navigators = {}
 local POLL_MS = 60 * 1000
 local KIND = OWNER .. ".panel"
@@ -136,7 +134,7 @@ local function effect(cx, kind: string, data)
 	elseif kind == "ask" then
 		local question = Store.question(data.kind, data.mount)
 		if question then
-			cx:prompt({ value = data.value, placeholder = question.text, icon = question.icon, action = question.action }):next(function(text, _, c)
+			cx:prompt({ value = data.value, placeholder = question.text .. ": " .. question.example, icon = question.icon, action = question.action }):next(function(text, _, c)
 				if text ~= nil then Store.answer(S, c or cx, data, text) end
 			end)
 		end
@@ -250,16 +248,15 @@ local function update_widget_preview(focused)
 	return items
 end
 
--- The companion's popup (popup.luau) is open from a widget click until the companion reports it closed.
-local popup_open, popup_targets = false, {}
-local function write_popup(cx): boolean
-	local model, targets = Popup.model(widget_inventory, S.presence, cx.session:focused(), S.workspace_sort,
-		#widget_failures > 0, widget_stale)
-	popup_targets = targets
-	return Popup.write(model)
+-- The popup over the status bar: its state while it is open, nil while it is closed.
+local POPUP = "devcli-popup"
+local popup
+local function popup_model(cx)
+	Popup.load(popup, widget_inventory, S.presence, cx.session:focused())
+	return Popup.model(popup, widget_failures, widget_stale)
 end
 local function refresh_popup(cx)
-	if popup_open and write_popup(cx) then cx:action("plugin." .. Popup.COMPANION .. ".refresh") end
+	if popup then tern.ui.update(POPUP, popup_model(cx)) end
 end
 
 local function first_content(tree, mine): number?
@@ -318,13 +315,45 @@ local function width_share(tree, pane: number): number?
 	return nil
 end
 
--- Columns across a whole tab, learned from each measured sidebar width; tabs in a window share it.
-local tab_cols: number? = nil
-local function learn_tab_cols(cx, pane: number, cols: number)
-	local tab = cx.session:tab_of(pane)
+local function share_of(cx, tab: number?, pane: number): number?
 	local layout = tab and cx.session:layout(tab)
 	local share = layout and width_share(layout.root, pane)
-	if share and share > 0 and share < 1 then tab_cols = cols / share end
+	return if share and share < 1 then share else nil
+end
+
+-- Gives a sidebar its width in the same call that placed it: nothing paints until the call returns, so no frame
+-- shows the width in between. Tern tells a block drawn by a UI bundle nothing about its size, so the first
+-- one-cell step also measures what a cell is worth here; the rate can drift between steps, so each one corrects it.
+local function fit(cx, pane: number, tab: number?, dir: string, chosen: number?)
+	local grow = if dir == "right" then "left" else "right"
+	local before, cells = share_of(cx, tab, pane), 1
+	for _ = 1, 12 do
+		if not before or cells == 0 or not cx.layout:resize(pane, grow, cells) then return end
+		local after = share_of(cx, tab, pane)
+		if not after or after == before then return end
+		local per_cell = (after - before) / cells
+		cells = math.floor(((chosen or SIDEBAR_COLS * per_cell) - after) / per_cell + 0.5)
+		before = after
+	end
+end
+
+-- Tern reports no divider drag, so look for one before the sidebar moves or closes.
+local function remember_widths(cx)
+	for key, held in sidebar_navigators do
+		local share = share_of(cx, held.tab, held.pane)
+		if share and held.share and math.abs(share - held.share) > 0.001 then
+			chosen_widths[key], held.share = share, share
+		end
+	end
+end
+
+-- The one way from the window to a panel: `cx.session:event` reaches no block drawn by a UI bundle, and says
+-- nothing about it. `heard(false)`: that panel was not there to listen.
+local function tell(cx, pane: number, event, heard: ((ok: boolean) -> ())?)
+	cx.hosts:send(nil, { pane = pane, event = event }):next(function(answer, err)
+		if err then tern.log.warn("devcli: the panel did not hear " .. event.act .. ": " .. tostring(err)) end
+		if heard then heard(answer == true) end
+	end)
 end
 
 -- The workspace holding the focused pane, so its row can be highlighted.
@@ -368,10 +397,10 @@ local function publish_presence(cx, force: boolean?)
 	end
 	for pane in presence_targets do
 		if force or presence_sent[pane] ~= payload then
-			local sent = pcall(function()
-				cx.session:event(pane, { ev = "action", act = "presence.snapshot", value = payload })
+			presence_sent[pane] = payload
+			tell(cx, pane, { ev = "action", act = "presence.snapshot", value = payload }, function(ok)
+				if not ok and presence_sent[pane] == payload then presence_sent[pane] = nil end
 			end)
-			if sent then presence_sent[pane] = payload else presence_targets[pane], presence_sent[pane] = nil, nil end
 		end
 	end
 	for pane in presence_sent do if not presence_targets[pane] then presence_sent[pane] = nil end end
@@ -395,6 +424,7 @@ open_navigator = function(cx, action: string?, value: string?, sidebar: boolean,
 		end
 	end
 	if sidebar and focus then tern.kv.set("sidebar", true) end
+	remember_widths(cx)
 	local current = cx.sessions:current()
 	local key = navigator_key(current)
 	local cached = tern.kv.get(key)
@@ -419,7 +449,6 @@ open_navigator = function(cx, action: string?, value: string?, sidebar: boolean,
 	end
 	if not anchor and not info then return nil end
 	local pane = info and info.pane
-	local target_cols = preferred_widths[key] or SIDEBAR_COLS
 	local placed = false
 	if pane then
 		local was_parked = info.parked
@@ -430,61 +459,31 @@ open_navigator = function(cx, action: string?, value: string?, sidebar: boolean,
 		local wrong_edge = sidebar and own_edge and content_edge
 			and (if dir == "right" then own_edge < content_edge - 0.000001 else own_edge > content_edge + 0.000001)
 		if anchor and ((place and not info.floating) or was_parked or cx.session:tab_of(pane) ~= tab or wrong_edge) then
-			-- A move splits its target in half. Size it in the same call, or Tern paints the half-width split
-			-- before the measured resize below shrinks it (seen as an opening animation on every tab switch).
+			-- A move splits its target in half; `fit` below undoes that before anything paints.
 			if not cx.layout:move(pane, anchor, dir, { focus = focus }) then
 				cx:toast("error", "Could not move dev to this tab")
 				return nil
 			end
-			if sidebar and tab_cols then
-				-- Right after a move Tern converts cells against the old geometry, so one resize can overshoot.
-				-- Read the share back and correct with the observed rate; nothing paints until the call returns.
-				local grow = if dir == "right" then "left" else "right"
-				local want = target_cols / tab_cols
-				local per_cell = 1 / tab_cols
-				local function share(): number?
-					local now = cx.session:layout(tab)
-					return now and width_share(now.root, pane)
-				end
-				-- The rate drifts between steps (seen: six to seven resizes to settle); stop when it lands or stalls.
-				for _ = 1, 12 do
-					local before = share()
-					if not before then break end
-					local cells = math.floor((want - before) / per_cell + 0.5)
-					if cells == 0 or not cx.layout:resize(pane, grow, cells) then break end
-					local after = share()
-					if not after or after == before then break end
-					per_cell = (after - before) / cells
-				end
-			end
 			placed = true
 		end
-		if action then cx.session:event(pane, { ev = "action", act = action, value = value }) end
+		if action then tell(cx, pane, { ev = "action", act = action, value = value }) end
 		if focus then cx.layout:focus(pane) end
 	else
 		local args = if action then { if action == "create" then "create" else action } else nil
 		if args and value then table.insert(args, value) end
 		pane = cx:new_block(KIND, args, "beside", {
 			target = anchor, dir = dir,
-			ratio = if sidebar then PANEL_RATIO else 0.5, focus = focus,
+			ratio = if sidebar then chosen_widths[key] or PANEL_RATIO else 0.5, focus = focus,
 		})
 		if not pane then cx:toast("error", "The dev navigator is not loaded on this host", "Reload the plugin and try again.") return nil end
 		placed = true
 	end
 	tern.kv.set(key, pane)
 	if sidebar then
-		sidebar_navigators[key] = { pane = pane, tab = tab }
+		if placed then fit(cx, pane, tab, dir, chosen_widths[key]) end
+		sidebar_navigators[key] = { pane = pane, tab = tab, share = share_of(cx, tab, pane) }
 	else
 		sidebar_navigators[key] = nil
-	end
-	if sidebar and placed then
-		width_serial += 1
-		preferred_widths[key] = target_cols
-		width_requests[pane] = {
-			tab = tab, dir = dir, request = tostring(width_serial), target = target_cols,
-			fresh = info == nil, seen = {},
-		}
-		cx.session:event(pane, { ev = "action", act = "sidebar.measure", value = tostring(width_serial) })
 	end
 	return pane
 end
@@ -507,10 +506,10 @@ end
 
 -- Parking keeps a live thumbnail in Tern's deck. Hide must remove the block like its X.
 local function close_navigators(cx, include_parked: boolean)
+	remember_widths(cx)
 	table.clear(sidebar_navigators)
 	for _, pane in cx.session:panes() do
 		if pane.block == KIND and (include_parked or not pane.parked) then
-			width_requests[pane.pane] = nil
 			cx.layout:close(pane.pane)
 		end
 	end
@@ -555,7 +554,7 @@ local function schedule()
 				tern.log.warn("devcli: reconcile failed: " .. tostring(err))
 			end
 			if track_active(cx) then
-				for pane in owned(cx) do cx.session:event(pane, { ev = "action", act = "active", value = S.active_ws, root = S.active_root }) end
+				for pane in owned(cx) do tell(cx, pane, { ev = "action", act = "active", value = S.active_ws, root = S.active_root }) end
 				draw(cx)
 			end
 			publish_presence(cx)
@@ -822,7 +821,8 @@ local function read_widget_inventory(cx, done)
 				end
 			end
 			if widget_inventory and inventory_signature(widget_inventory) == inventory_signature(inventory) then
-				inventory = widget_inventory
+				-- An unchanged list keeps the row ids an open card or popup holds; dates and descriptions stay fresh.
+				for i, w in inventory do w.row_id = widget_inventory[i].row_id end
 			end
 			widget_inventory, widget_failures, widget_stale = inventory, failures, false
 			Store.set_presence(S, WorkspaceSessions.observe(here))
@@ -831,7 +831,10 @@ local function read_widget_inventory(cx, done)
 				-- Saved for the next window's first render; the fields are what dev already lists.
 				local saved = {}
 				for _, w in inventory do
-					table.insert(saved, { name = w.name, path = w.path, root = w.root, root_label = w.root_label, createdAt = w.createdAt })
+					table.insert(saved, {
+						name = w.name, path = w.path, root = w.root, root_label = w.root_label, createdAt = w.createdAt,
+						lastUsedAt = w.lastUsedAt, mountCount = w.mountCount, description = w.description,
+					})
 				end
 				if pcall(tern.kv.set, INVENTORY_KEY, saved) then saved_signature = signature end
 			end
@@ -889,6 +892,7 @@ local function read_widget_inventory(cx, done)
 							widget_serial += 1
 							table.insert(inventory, {
 								name = w.name, path = w.path, root = r.path, root_label = r.alias or r.path, createdAt = w.createdAt,
+								lastUsedAt = w.lastUsedAt, mountCount = w.mountCount, description = w.description,
 								row_id = "ws" .. tostring(widget_serial),
 							})
 						end
@@ -919,6 +923,8 @@ local function start_widget_preview(cx)
 					name = w.name, path = w.path, root = w.root,
 					root_label = if type(w.root_label) == "string" then w.root_label else w.root,
 					createdAt = if type(w.createdAt) == "string" then w.createdAt else nil,
+					lastUsedAt = if type(w.lastUsedAt) == "string" then w.lastUsedAt else nil,
+					mountCount = tonumber(w.mountCount), description = if type(w.description) == "string" then w.description else nil,
 					row_id = "ws" .. tostring(widget_serial),
 				})
 			end
@@ -992,58 +998,76 @@ tern.on("widget_action", function(ev, cx)
 	return true
 end)
 
--- A widget click shows the companion's popup, unless the settings choose Open or the companion is not installed.
+-- Runs what the popup asks for. It closes first: whatever comes next takes the focus.
+local function popup_action(cx, act: string, id: string?)
+	tern.ui.unmount(POPUP)
+	local rows = popup.workspaces
+	popup = nil
+	if act == "panel" then
+		open_dev(cx, true)
+	elseif act == "all" then
+		widget_menu(cx)
+	elseif act == "create" then
+		open_navigator(cx, "create", nil, surface() == "sidebar", true)
+	else
+		local pane, row = nil, id
+		if act == "agent" then pane, row = string.match(id or "", "^(%d+)|(.*)$") end
+		local w
+		for _, x in rows do
+			if View.id(x) == row then w = x break end
+		end
+		if not w then
+			cx:toast("info", "Workspace list changed", "Choose the workspace again.")
+		elseif act == "open" then
+			WorkspaceSessions.open(cx, w, { workspaces = widget_inventory })
+		elseif act == "start" then
+			start_omp(cx, w)
+		else
+			local target = table.clone(w)
+			target.agent_pane = tonumber(pane)
+			WorkspaceSessions.show_open(cx, target, { workspaces = widget_inventory })
+		end
+	end
+end
+
+-- A widget click toggles the popup, unless the settings choose Open or this Tern cannot mount one.
 local function widget_click(cx)
-	if tern.kv.get("widget_click") == "open" or not Popup.available() then
+	if popup then
+		tern.ui.unmount(POPUP)
+		popup = nil
+		return
+	end
+	if tern.kv.get("widget_click") == "open" then
 		open_dev(cx)
 		return
 	end
 	start_widget_preview(cx)
 	Store.set_presence(S, WorkspaceSessions.observe(cx))
-	if not write_popup(cx) then
+	popup = Popup.new()
+	local ok = pcall(tern.ui.mount, POPUP, {
+		ui = "popover", slot = "statusbar.popover", model = popup_model(cx),
+		event = function(ev, here)
+			if not popup then return end
+			local act, value = Popup.event(popup, ev)
+			if act == true then
+				refresh_popup(here)
+			elseif act then
+				popup_action(here, act, value)
+			end
+		end,
+		closed = function(reason, err, here)
+			popup = nil
+			if reason == "failed" then here:toast("error", "The workspaces popup stopped", Redaction.text(tostring(err))) end
+		end,
+	})
+	if not ok then
+		popup = nil
 		open_dev(cx)
-		return
-	end
-	popup_open = true
-	cx:action("plugin." .. Popup.COMPANION .. ".toggle")
-end
-
--- The companion's choice (Popup.take_request); every action runs here, where the data lives.
-local function popup_request(cx)
-	local request = Popup.take_request()
-	if not request then return end
-	local act, id = request.act, request.id
-	if act == "sort" then
-		if Store.workspace_sorts[id] then
-			S.workspace_sort = id
-			tern.kv.set("workspace_sort", id)
-			tern.kv.set("changed", tern.now())
-			refresh_popup(cx)
-		end
-		return
-	end
-	popup_open = false
-	if act == "panel" then
-		open_dev(cx, true)
-	elseif act == "all" then
-		widget_menu(cx)
-	elseif act == "go" or act == "agent" or act == "open" or act == "omp" then
-		local w = popup_targets[id]
-		if not w then
-			cx:toast("info", "Workspace list changed", "Choose the workspace again.")
-		elseif act == "open" then
-			WorkspaceSessions.open(cx, w, { workspaces = widget_inventory })
-		elseif act == "omp" then
-			start_omp(cx, w)
-		else
-			WorkspaceSessions.show_open(cx, w, { workspaces = widget_inventory })
-		end
 	end
 end
 
 tern.command({ id = "menu", title = "dev: Workspaces", icon = "folder", run = widget_menu })
 tern.command({ id = "widget", title = "dev: Workspaces popup", icon = "layers", run = widget_click })
-tern.command({ id = "popover_request", title = "dev: Apply popup choice", icon = "layers", run = popup_request })
 tern.chrome.widget("dev", {
 	name = "dev",
 	description = "Click for the workspaces popup, or dev itself (see dev settings). Hover to switch workspaces or start OMP.",
@@ -1167,61 +1191,6 @@ tern.route.link(function(link, cx)
 	end
 	if kind == "presence.refresh" then
 		publish_presence(cx, true)
-		-- A freshly created host block may not have mounted when its first event was sent.
-		for pane, pending in width_requests do
-			cx.session:event(pane, { ev = "action", act = "sidebar.measure", value = pending.request })
-		end
-	elseif kind == "sidebar.width" then
-		local pane, cols = tonumber(data.pane), tonumber(data.cols)
-		local pending = pane and width_requests[pane]
-		-- A new block can report its initial resize before it receives sidebar.measure.
-		-- Only moves have an old geometry that requires a matching measurement token.
-		local initial = pending and pending.fresh and not data.request and link.pane == pane
-		local answers = pending and (initial or pending.request == data.request)
-		-- A stray report during a pending measurement, or an answer repeating a width already seen, predates a
-		-- resize already issued; learning from it would misjudge the tab width, so only fresh answers and plain
-		-- divider drags count.
-		local fresh_answer = answers and not (cols and pending.seen[cols])
-		if pane and cols and cols > 0 and (fresh_answer or (not pending and not data.request)) then
-			learn_tab_cols(cx, pane, cols)
-		end
-		if answers then
-			local info = cx.session:pane(pane)
-			if not enabled() or not info or info.block ~= KIND or info.tab ~= pending.tab or info.parked
-				or cols == pending.target or (cols and (cols <= 0 or pending.seen[cols])) then
-				width_requests[pane] = nil
-			elseif not cols then
-				-- Tern can omit the initial resize after switching tabs. Move the divider
-				-- one cell once to get a real measurement, never the placeholder width.
-				if pending.fresh and not pending.probed and link.pane == pane then
-					pending.probed = true
-					if not cx.layout:resize(pane, if pending.dir == "right" then "left" else "right", 1) then
-						width_requests[pane] = nil
-					end
-				end
-			else
-				pending.seen[cols] = true
-				local delta = pending.target - cols
-				if pending.delta and pending.delta * delta < 0 and math.abs(delta) > 1 then
-					delta = if delta > 0 then math.floor(delta / 2) else math.ceil(delta / 2)
-				end
-				pending.delta = delta
-				if cx.layout:resize(pane, if pending.dir == "right" then "left" else "right", delta) then
-					-- Read back the actual width: cell-to-divider conversion can round or clamp.
-					cx.session:event(pane, { ev = "action", act = "sidebar.measure", value = pending.request })
-				else
-					width_requests[pane] = nil
-				end
-			end
-		elseif not pending and not data.request and pane and cols and cols > 0 then
-			local info = cx.session:pane(pane)
-			if enabled() and info and info.block == KIND and not info.parked then
-				-- Keep the measured width across close/reopen, not the transient pane id.
-				local key = navigator_key(cx.sessions:current())
-				local tracked = sidebar_navigators[key]
-				if tracked and tracked.pane == pane then preferred_widths[key] = cols end
-			end
-		end
 	elseif kind == "refresh" then
 		Store.refresh(S, cx)
 	elseif kind == "environment" then
@@ -1277,7 +1246,6 @@ end)
 for _, name in { "tab_created", "tab_closed", "pane_created", "pane_closed", "cwd", "title", "session_ended" } do
 	tern.on(name, function(ev, cx)
 		if name == "pane_closed" then
-			width_requests[ev.pane] = nil
 			WorkspaceSessions.agent_event({ pane = ev.pane, result = "closed" })
 		end
 		schedule()

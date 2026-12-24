@@ -1,6 +1,6 @@
 --!nonstrict
--- Editable native navigator, shared by sidebar and panel placements.
--- Window-only effects go through the `devcli://` route; dialogs stay in this block's native layer.
+-- The navigator's service half, shared by sidebar and panel placements: it owns the data and every action, and
+-- returns the node trees panel.luau draws. Window-only effects go through the `devcli://` route.
 
 local Store = require("./store")
 local View = require("./view")
@@ -15,41 +15,10 @@ local POLL_MS = 60 * 1000
 -- How often the block looks for a change another surface made (kv "changed", stamped by the window half).
 local TICK_MS = 2 * 1000
 
--- Field ids are the keyed path: region `main`, the view root `root`, then `form`/`ask` for their fields.
-local FIELD_PATH = {
-	f_filter = "main.root.f_filter",
-	f_query = "main.root.f_query",
-	f_ask = "main.root.ask.f_ask",
-}
-for _, key in Forms.keys do FIELD_PATH[key] = "layer.dialog.form." .. key end
-
--- Fields that outlive the create/add forms.
-local KEEP = { f_filter = true, f_query = true, f_ask = true }
-
 local running: { [number]: any } = {}
 local Panel
 local settings_view, settings_event
 local doctor_view, doctor_context_matches
-
-local function units(text: string): number
-	local n = 0
-	for _, cp in utf8.codes(text) do
-		n += if cp > 0xFFFF then 2 else 1
-	end
-	return n
-end
-
-local function bytes(text: string, offset: number): number
-	local n = 0
-	for pos, cp in utf8.codes(text) do
-		local width = if cp > 0xFFFF then 2 else 1
-		if n + width > offset then
-			return pos - 1
-		end
-		n += width
-	end
-	return #text
-end
 
 local function encode(text: string): string
 	return (string.gsub(text, "[^%w%-%._~]", function(c)
@@ -74,37 +43,14 @@ local function field(state, key: string): string
 	return state.fields[key].text
 end
 
--- The selection's far end as a UTF-16 offset, nil when nothing is selected.
-local function anchor_units(f): number?
-	if f.anchor and f.anchor ~= f.cursor then
-		return units(string.sub(f.text, 1, f.anchor))
-	end
-	return nil
+-- `n` counts the edits of the field this half has heard, so the panel can tell an older text from a new one.
+local function input(state, key: string, placeholder: string, aria: string, icon: string?)
+	return ui.node("input", { key = key, text = field(state, key), n = state.heard[key], placeholder = placeholder, aria = aria, icon = icon })
 end
 
-local function input(state, key: string, placeholder: string, aria: string)
-	local f = state.fields[key]
-	return ui.node("input", {
-		key = key,
-		text = f.text,
-		cursor = units(string.sub(f.text, 1, f.cursor)),
-		anchor = anchor_units(f),
-		placeholder = placeholder,
-		aria = aria,
-	})
-end
-
--- A wrapping multi-line field; newlines are dropped on edit, so it holds one paragraph.
+-- A wrapping multi-line field that holds one paragraph.
 local function editor(state, key: string, placeholder: string)
-	local f = state.fields[key]
-	return ui.node("editor", {
-		key = key,
-		text = f.text,
-		cursor = units(string.sub(f.text, 1, f.cursor)),
-		anchor = anchor_units(f),
-		maxLines = 6,
-		placeholder = placeholder,
-	})
+	return ui.node("editor", { key = key, text = field(state, key), n = state.heard[key], placeholder = placeholder })
 end
 
 local function label(text: string)
@@ -120,88 +66,6 @@ local validate = Forms.validate
 local submit = Forms.submit
 local reset_form = Forms.reset
 local set_field = Forms.set_field
-
--- Byte offset of the character boundary before / after `at`.
-local function boundary_before(text: string, at: number): number
-	if at <= 0 then
-		return 0
-	end
-	return (utf8.offset(text, -1, at + 1) or 1) - 1
-end
-
-local function boundary_after(text: string, at: number): number
-	if at >= #text then
-		return #text
-	end
-	local nxt = utf8.offset(text, 2, at + 1)
-	return if nxt then nxt - 1 else #text
-end
-
--- Replaces bytes (from, to] and puts the caret after the replacement.
-local function replace(f, from: number, to: number, text: string)
-	f.text = string.sub(f.text, 1, from) .. text .. string.sub(f.text, to + 1)
-	f.cursor, f.anchor = from + #text, nil
-end
-
--- Edits a field from a key. A field with focus and shown to the user accepts typed text, paste and caret keys as
--- `key` events, regardless of whether earlier changes arrived as native `edit` events.
--- Returns whether the key was used.
-local function edit_key(f, key: Key, paragraph: boolean): boolean
-	local cursor = math.clamp(f.cursor, 0, #f.text)
-	local anchor = f.anchor
-	local lo, hi = cursor, cursor
-	if anchor then
-		lo, hi = math.min(anchor, cursor), math.max(anchor, cursor)
-	end
-	local name = key.name
-	if ((key.ctrl and not key.alt) or key.meta) and name == "a" then
-		f.anchor, f.cursor = 0, #f.text
-		return true
-	elseif name == "left" or name == "right" or name == "home" or name == "end" then
-		local target
-		if name == "home" then
-			target = 0
-		elseif name == "end" then
-			target = #f.text
-		elseif lo ~= hi and not key.shift then
-			target = if name == "left" then lo else hi
-		else
-			target = if name == "left" then boundary_before(f.text, cursor) else boundary_after(f.text, cursor)
-		end
-		f.anchor = if key.shift then (anchor or cursor) else nil
-		f.cursor = target
-		return true
-	elseif name == "backspace" or name == "delete" then
-		if lo == hi then
-			if name == "backspace" then
-				lo = boundary_before(f.text, cursor)
-			else
-				hi = boundary_after(f.text, cursor)
-			end
-		end
-		if lo == hi then
-			return false
-		end
-		replace(f, lo, hi, "")
-		return true
-	end
-	local text = key.text
-	if name == "paste" then
-		text = (string.gsub(text or "", "[\r\n]+", if paragraph then " " else ""))
-	elseif key.meta or (key.ctrl and not key.alt) then
-		return false -- a chord; ctrl+alt is AltGr, which types
-	elseif text == nil and name == "space" then
-		text = " "
-	elseif text == nil and not (key.ctrl or key.alt) and utf8.len(name) == 1 then
-		-- Tern may send the typed character as the key's name with no `text`; named keys (enter, f6, tab) are longer.
-		text = if key.shift then string.upper(name) else name
-	end
-	if type(text) ~= "string" or text == "" or string.find(text, "%c") then
-		return false
-	end
-	replace(f, lo, hi, text)
-	return true
-end
 
 -- The fields this screen draws, by key.
 local function shown_fields(state): { [string]: boolean }
@@ -232,10 +96,7 @@ local function focus_first(state)
 		elseif screen == "search" then "f_query"
 		elseif state.queries[screen] ~= nil then "f_filter"
 		else nil
-	state.focus_field = key
-	if key then
-		state.cx:frame({ { "focus", FIELD_PATH[key] } })
-	end
+	Forms.focus(state, key)
 end
 
 -- After a click or key: a new question gets its field (prefilled) and the screen's field gets focus.
@@ -252,8 +113,7 @@ local function settle(state, before_screen: string, before_ask)
 		local closing = state.dialog_seen ~= nil and dialog == nil
 		state.dialog_seen = dialog
 		if closing and state.return_focus and shown_fields(state)[state.return_focus] then
-			state.focus_field = state.return_focus
-			state.cx:frame({ { "focus", FIELD_PATH[state.return_focus] } })
+			Forms.focus(state, state.return_focus)
 		else
 			focus_first(state)
 		end
@@ -288,6 +148,7 @@ local function poll(state)
 		local stamp = tern.kv.get("changed")
 		if stamp ~= state.seen or tern.now() - state.polled >= POLL_MS then
 			state.seen, state.polled = stamp, tern.now()
+			Store.preferences(state.store, "list_style")
 			Store.refresh(state.store, nil)
 		elseif state.store.screen == "home" then
 			-- Age only observed transitions. Reuse the block timer, never poll dev for time labels.
@@ -305,34 +166,10 @@ local function poll(state)
 	end)
 end
 
--- Only an explicit placement requests sizing; later manual divider changes remain untouched.
+-- A new split settles before the panel asks the window for anything.
 local LAYOUT_SETTLE_MS = 120
 
-local function report_width(state, cx)
-	if not state.width_request then return end
-	if not state.cols then
-		-- cx.cols can still contain the provisional 80 cells until the first resize.
-		cx:open("devcli://sidebar.width?pane=" .. tostring(cx.pane) .. "&request=" .. state.width_request)
-		return
-	end
-	local request = state.width_request
-	state.width_request = nil
-	cx:open("devcli://sidebar.width?pane=" .. tostring(cx.pane) .. "&cols=" .. tostring(state.cols) .. "&request=" .. request)
-end
-
-local function measure_width(state, cx)
-	if state.width_timer then state.width_timer:cancel() end
-	-- A move reaches the host asynchronously; wait for destination resize events to settle.
-	state.width_timer = tern.timer(LAYOUT_SETTLE_MS, function()
-		state.width_timer = nil
-		if alive(state) then report_width(state, cx) end
-	end)
-end
-
 Panel = {
-	features = { "edit" },
-	font = "sans",
-
 	init = function(cx: BlockCx, args: { string }, _saved: any)
 		local previous = running[cx.pane]
 		if previous and previous.timer then
@@ -343,15 +180,16 @@ Panel = {
 			cx = cx,
 			queries = { home = "", worksets = "", mirrors = "", prs = "", wis = "" },
 			fields = {
-				f_filter = { text = "", cursor = 0 },
-				f_query = { text = "", cursor = 0 },
-				f_ask = { text = "", cursor = 0 },
+				f_filter = { text = "" },
+				f_query = { text = "" },
+				f_ask = { text = "" },
 			},
 			form = nil,
 			validate = validate,
 			form_values = form_values,
 			seen = tern.kv.get("changed"), -- last change stamp this block reloaded for
 			polled = tern.now(),
+			heard = {}, -- [field] = number of its last edit that arrived
 		}
 		reset_form(state)
 		state.store = Store.new({
@@ -406,10 +244,11 @@ Panel = {
 		Store.refresh(state.store, nil)
 		poll(state)
 		-- A zero-delay callback can run before the host accepts events for this pane.
-		-- Request the snapshot and placement measurement after the split settles.
+		-- Request the snapshot after the split settles.
 		tern.timer(LAYOUT_SETTLE_MS, function()
 			if alive(state) then cx:open("devcli://presence.refresh") end
 		end)
+		focus_first(state)
 		return state
 	end,
 
@@ -425,22 +264,23 @@ Panel = {
 		return "dev"
 	end,
 
-	view = function(state, _cx: BlockCx): BlockView
+	model = function(state, _cx: BlockCx)
 		local s = state.store
 		s.filter = field(state, "f_filter")
-		local opts = {}
+		local opts = { leaves = {} }
 		if state.queries[s.screen] ~= nil then
-			opts.filter = input(state, "f_filter", "Search " .. (if s.screen == "home" then "workspaces" elseif s.screen == "worksets" then "worksets" elseif s.screen == "prs" then "pull requests" elseif s.screen == "wis" then "work items" else "mirrors") .. "…", "Search collection")
+			local what = { home = "workspaces", worksets = "worksets", prs = "pull requests", wis = "work items", mirrors = "mirrors" }
+			opts.filter = input(state, "f_filter", "Filter " .. what[s.screen], "Search collection", "search")
 		elseif s.screen == "search" then
-			opts.query = input(state, "f_query", "Search mirror contents (qmd) · Enter searches", "Search mirror contents")
+			opts.query = input(state, "f_query", "Search code, then Enter", "Search mirror contents", "search")
 		end
 		if s.ask then
 			local q = Store.question(s.ask.kind, s.ask.mount)
 			if q then
-				opts.ask = input(state, "f_ask", q.text, q.text)
+				opts.ask = input(state, "f_ask", q.example, q.text)
 			end
 		end
-		local main, dock = View.render(s, opts)
+		local main = View.render(s, opts)
 		local layer = ui.col({})
 		if state.settings or s.modal then
 			local body = if state.settings then settings_view(state) else Forms.render(state, input, editor)
@@ -451,32 +291,34 @@ Panel = {
 			if not state.settings then
 				table.insert(children, View.with(ui.row(Forms.footer(state)), { key = "dialog-foot", role = View.role("dialog-foot") }))
 			end
-			-- Tern does not draw region roots; a child overlay owns the native header, body and footer.
 			layer = ui.col({ ui.node("overlay", {
-				key = "dialog", modal = true, size = "md", role = View.role("dialog"),
-				head = if state.settings then "dev settings" else Forms.title(state),
-				["end"] = "layer.dialog.close", foot = if state.settings then nil else "layer.dialog.dialog-foot",
+				key = "dialog", role = View.role("dialog"), arrows = state.picker ~= nil,
+				head = if state.settings then "Settings" else Forms.title(state),
+				foot = not state.settings,
 				actions = { close = "modal.close" },
 			}, children) })
 		end
-		return { main = main, dock = dock, layer = layer }
-	end,
-
-	resize = function(state, cols: number, _rows: number, cx: BlockCx)
-		state.cols = cols
-		if state.width_request then
-			measure_width(state, cx)
-		else
-			cx:open("devcli://sidebar.width?pane=" .. tostring(cx.pane) .. "&cols=" .. tostring(cols))
+		-- The keys the panel claims while it has focus. A text field keeps the ones that type.
+		local keys = {}
+		if not state.settings and not s.modal then
+			table.insert(keys, "f5")
+			if s.screen ~= "home" or s.ask or s.filter ~= "" then table.insert(keys, "escape") end
+			if s.screen == "home" then
+				for _, name in { "up", "down", "/", "n" } do table.insert(keys, name) end
+			end
 		end
-		if state.focus_field == nil then focus_first(state) end
+		return {
+			main = main, layer = layer, keys = keys, focus = state.focus,
+			cursor = if s.screen == "home" and s.cursor then "ws:" .. s.cursor else nil,
+			nativeLeaves = opts.leaves,
+		}
 	end,
 
 	key = function(state, key: Key, cx: BlockCx): boolean?
 		local s = state.store
 		local screen, ask = s.screen, s.ask
 		local name = key.name
-		if not s.modal and not state.settings and screen == "home" and not state.focus_field and not (key.ctrl or key.alt or key.meta) then
+		if not s.modal and not state.settings and screen == "home" and not (key.ctrl or key.alt or key.meta) then
 			if name == "/" then
 				focus_first(state)
 				return true
@@ -494,9 +336,6 @@ Panel = {
 				Store.dispatch(s, cx, "modal.close", nil)
 			elseif s.ask then
 				s.ask = nil
-			elseif s.sort_open then
-				s.sort_open = nil
-				cx:render()
 			elseif s.screen == "home" and field(state, "f_filter") ~= "" then
 				set_field(state, "f_filter", "")
 				s.cursor = nil
@@ -539,25 +378,19 @@ Panel = {
 			Store.refresh(s, cx, true)
 			return true
 		end
-		-- Typed text, paste and caret keys edit the currently focused field.
-		local focused = state.focus_field
-		if focused and shown_fields(state)[focused] and edit_key(state.fields[focused], key, focused == "f_desc") then
-			Forms.changed(state, focused)
-			if focused == "f_filter" then
-				s.cursor = nil -- a new filter starts the selection over at the first match
-				s.pages[s.screen] = 1
-			end
-			return true
-		end
 		return false
 	end,
 
 	event = function(state, ev: UiEvent, cx: BlockCx)
 		local s = state.store
-		if ev.ev == "action" and ev.act == "sidebar.measure" then
-			state.width_request = ev.value
-			measure_width(state, cx)
+		if ev.ev == "key" then
+			if Panel.key(state, { name = ev.value }, cx) then cx:render() end
 			return
+		end
+		-- The panel sends `act=value` in one string; the window half, through "message", sends the two apart.
+		if ev.ev == "action" and ev.act == nil and type(ev.value) == "string" then
+			local act, value = string.match(ev.value, "^([^=]*)=(.*)$")
+			ev = { ev = "action", act = act or ev.value, value = value }
 		end
 		if ev.ev == "action" and ev.act == "presence.snapshot" then
 			local ok, observation = pcall(tern.json.decode, ev.value)
@@ -574,25 +407,23 @@ Panel = {
 			if Store.norm(ev.root) == Store.norm(s.active_root) then s.active_ws = ev.value cx:render() end
 			return
 		end
-		local id = type(ev.id) == "string" and ev.id or ""
-		local key = string.match(id, "([^%.]+)$")
-		local f = key and state.fields[key]
+		local key = ev.key
+		local f = type(key) == "string" and state.fields[key]
+		local edit = string.match(ev.ev, "^input:(%d+)$")
+		if edit then
+			state.heard[key] = tonumber(edit)
+			ev = { ev = "input", key = key, value = ev.value } -- the event Tern hands over is read-only
+		end
 		if f and not shown_fields(state)[key] then return end
 		if f and ev.ev == "focus" then
 			state.focus_field = key
-			cx:frame({ { "focus", id } })
 			return
-		elseif f and ev.ev == "edit" then
+		elseif f and ev.ev == "input" and type(ev.value) == "string" then
 			state.focus_field = key
-			-- Offsets are UTF-16 [from, to); skip edits computed against an older text (keys in flight).
-			if type(ev.from) ~= "number" or type(ev.to) ~= "number" or type(ev.text) ~= "string" or ev.len ~= units(f.text) then
-				return
-			end
-			local first, last = bytes(f.text, math.min(ev.from, ev.to)), bytes(f.text, math.max(ev.from, ev.to))
-			local text = string.gsub(ev.text, "[\r\n]+", if key == "f_desc" then " " else "")
-			f.text = string.sub(f.text, 1, first) .. text .. string.sub(f.text, last + 1)
-			f.cursor = if type(ev.cursor) == "number" then bytes(f.text, ev.cursor) else first + #text
-			f.anchor = nil
+			-- A trailing line break is the Return that submitted the form; a pasted one becomes a space.
+			local text = string.gsub(string.gsub(ev.value, "[\r\n]+$", ""), "[\r\n]+", " ")
+			if text == f.text then return end
+			f.text = text
 			Forms.changed(state, key)
 			if key == "f_filter" then
 				-- A new filter starts the selection over at the first match.
@@ -722,60 +553,68 @@ doctor_context_matches = function(entry)
 	return entry.root == tern.kv.get("root") and entry.revision == ShellEnv.config().revision
 end
 
+-- One preference: its name, the choices side by side, and what choosing means.
+local function setting(title: string, act: string, current: string, choices, text: string)
+	local buttons = {}
+	for _, c in choices do
+		table.insert(buttons, View.button(c[2], act .. "=" .. c[1], { variant = "seg", on = current == c[1] }))
+	end
+	return View.with(ui.col({
+		View.with(ui.row({
+			View.with(ui.text(ui.span(title)), { role = View.role("setting-name") }),
+			View.with(ui.row(buttons), { class = "segments" }),
+		}), { role = View.role("setting-top") }),
+		View.hint(text),
+	}), { role = View.role("setting"), key = "setting-" .. act })
+end
+
+local STYLES = { { "detailed", "Detailed" }, { "compact", "Compact" } }
+
 settings_view = function(state)
-		local stored = tern.kv.get("surface")
-		local current = if stored == "panel" or stored == "floating" then stored else "sidebar"
-		local click = if tern.kv.get("widget_click") == "open" then "open" else "popup"
-		local config = ShellEnv.config()
-		if state.doctor and not doctor_context_matches(state.doctor) then state.doctor = nil end
-		local function choice(text: string, value: string)
-			local on = current == value
-			return View.button(text, "surface=" .. value, { on = on, variant = if on then "primary" else "default", size = "md" })
-		end
-		local function click_choice(text: string, value: string)
-			local on = click == value
-			return View.button(text, "widget_click=" .. value, { on = on, variant = if on then "primary" else "default", size = "md" })
-		end
-		local side = if tern.kv.get("sidebar_side") == "left" then "left" else "right"
-		local function side_choice(text: string, value: string)
-			local on = side == value
-			return View.button(text, "sidebar.side=" .. value, { on = on, variant = if on then "primary" else "default", size = "md" })
-		end
-		local kids = {
-			label("Widget click"),
-			View.with(ui.row({ click_choice("Popup · quick switch", "popup"), click_choice("Open dev", "open") }), { role = View.role("choices") }),
-			View.hint("Popup lists workspaces and their agents above the status bar; it needs the devcli-popover companion plugin and opens dev without it. Open dev shows dev as chosen below."),
-			label("Open dev as"),
+	local stored, side = tern.kv.get("surface"), tern.kv.get("sidebar_side")
+	local config = ShellEnv.config()
+	local shell = config.mode == "shell"
+	if state.doctor and not doctor_context_matches(state.doctor) then state.doctor = nil end
+	local kids = {
+		label("Lists"),
+		setting("Workspace list", "list_style", Store.style("list_style"), STYLES,
+			"Detailed shows repositories and every agent. Compact keeps one line per workspace and opens the rest in place."),
+		setting("Status bar popup", "popup_style", Store.style("popup_style"), STYLES, "The same choice for the list above the status bar."),
+		label("Opening dev"),
+		setting("Status bar click", "widget_click", if tern.kv.get("widget_click") == "open" then "open" else "popup",
+			{ { "popup", "Popup" }, { "open", "Open dev" } }, "Popup lists workspaces and their agents. Open dev goes straight to the view chosen below."),
+		setting("Open as", "surface", if stored == "panel" or stored == "floating" then stored else "sidebar",
+			{ { "sidebar", "Sidebar" }, { "panel", "Panel" }, { "floating", "Floating" } },
+			"Sidebar follows you across tabs. Panel stays in the tab where it was opened. Floating opens over the tab."),
+		setting("Sidebar side", "sidebar.side", if side == "left" then "left" else "right", { { "left", "Left" }, { "right", "Right" } },
+			"Remembered across tabs. Other blocks keep their arrangement."),
+		label("Environment"),
+		View.with(ui.col({
 			View.with(ui.row({
-				choice("Sidebar · follows tabs", "sidebar"), choice("Panel · stays in tab", "panel"), choice("Floating · over the tab", "floating"),
-			}), { role = View.role("choices") }),
-			View.hint("Same navigator and data. Sidebar moves to the active tab on the chosen side. Panel opens beside the focused block and stays in that tab when you switch tabs. Floating opens it over the tab. dev: Open (Ctrl+Alt+Shift+D) shows the chosen mode in the current tab."),
-			label("Sidebar side"),
-			View.with(ui.row({ side_choice("Left", "left"), side_choice("Right", "right") }), { role = View.role("choices") }),
-			View.hint("Right by default. The side is remembered across tabs; existing content blocks keep their arrangement."),
-			label("Execution environment"),
-			ui.text(if config.mode == "shell" then tostring(config.kind) .. " · " .. tostring(config.shell) else "Inherited from Tern (default)"),
-			View.hint("Inherited mode never runs profiles. Opting into shell initialization executes all startup commands, including credential tools, in each command directory. Variables are cached only in memory."),
-			ui.row({
-				View.button("Choose environment…", "environment", { icon = "terminal", size = "md" }),
-				View.button("Refresh environment", "environment.refresh", { icon = "refresh", size = "md", disabled = if config.mode == "shell" then nil else "Inherited mode uses Tern's current environment" }),
-			}),
-			label("dev selection"),
-			ui.code(if config.mode == "shell" then "DEV_TERN_BIN, then the initialized PATH in the operation's directory" else DevCli.binary(), "sh"),
-			View.hint("Commands use their workspace directory, or the selected root; discovery uses the home directory. Errors show the executable and directory actually used. DEV_TERN_BIN is an explicit override."),
-			View.with(ui.row({
-				label("Health"),
-				View.button(if state.doctor then "Run again" else "Run dev doctor", "doctor", {
-					icon = "refresh",
-					size = "md",
-					busy = state.doctor ~= nil and state.doctor.loading,
+				View.with(ui.text(ui.span(if shell then tostring(config.kind) .. ", " .. tostring(config.shell) else "Inherited from Tern")), { role = View.role("setting-name") }),
+				ui.row({
+					View.button("", "environment.refresh", {
+						icon = "refresh", variant = "quiet", title = "Refresh environment",
+						disabled = if shell then nil else "Inherited mode uses Tern's current environment",
+					}),
+					View.button("Change…", "environment", { icon = "terminal", title = "Choose environment" }),
 				}),
-			}), { role = View.role("plan-row"), key = "doctor-head" }),
-		}
-		for _, n in doctor_view(state.doctor) do
-			table.insert(kids, n)
-		end
-		return View.with(ui.col(kids), { key = "settings", role = View.role("form") })
+			}), { role = View.role("setting-top") }),
+			View.hint(if shell then "Runs every startup command of this shell, credential tools included, in each command's folder. Variables stay in memory only."
+				else "No shell profile runs. Choose a shell when dev needs variables that only your profile sets."),
+			ui.kv({ { ui.span("dev", "muted"), ui.span(if shell then "DEV_TERN_BIN, then PATH of that shell" else DevCli.binary(), "mono") } }),
+		}), { role = View.role("setting"), key = "setting-environment" }),
+		View.with(ui.row({
+			label("Health"),
+			View.button(if state.doctor then "Run again" else "Run dev doctor", "doctor", {
+				icon = "stethoscope", variant = "quiet", busy = state.doctor ~= nil and state.doctor.loading,
+			}),
+		}), { role = View.role("section"), key = "doctor-head" }),
+	}
+	for _, n in doctor_view(state.doctor) do
+		table.insert(kids, n)
+	end
+	return View.with(ui.col(kids), { key = "settings", role = View.role("form") })
 end
 
 settings_event = function(state, ev: UiEvent, cx: BlockCx)
@@ -793,6 +632,10 @@ settings_event = function(state, ev: UiEvent, cx: BlockCx)
 		elseif ev.act == "sidebar.side" and (ev.value == "left" or ev.value == "right") then
 			tern.kv.set("sidebar_side", ev.value)
 			cx:open("devcli://sidebar.side?value=" .. ev.value)
+			cx:render()
+		elseif (ev.act == "list_style" or ev.act == "popup_style") and (ev.value == "detailed" or ev.value == "compact") then
+			tern.kv.set(ev.act, ev.value)
+			state.store.list_style = Store.style("list_style")
 			cx:render()
 		elseif ev.act == "environment" then
 			cx:open("devcli://environment")
@@ -824,3 +667,12 @@ settings_event = function(state, ev: UiEvent, cx: BlockCx)
 end
 
 tern.block.define("panel", Panel)
+
+-- What the window half tells one panel; false when that panel is not running (yet).
+tern.on("message", function(ev)
+	local state = running[ev.data.pane]
+	if not state or not alive(state) then return false end
+	Panel.event(state, ev.data.event, state.cx)
+	state.cx:render()
+	return true
+end)

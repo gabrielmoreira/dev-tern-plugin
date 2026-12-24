@@ -58,14 +58,19 @@ if #calls == 1 then
 	check(s.prs and s.prs[1].id == 2, "Committed query results become the visible collection")
 	local View = Shim.load(base .. "/view.luau")
 	local tree = View.render(s, {})
-	local function visible_text(node)
-		if type(node) ~= "table" then return "" end
-		local out = {}
-		for _, span in (node.p or {}).spans or {} do table.insert(out, tostring(span.t or "")) end
-		for _, child in node.c or {} do table.insert(out, visible_text(child)) end
-		return table.concat(out, " ")
+	-- The scope choice that is on, as its action.
+	local function chosen(node): string?
+		if type(node) ~= "table" then return nil end
+		local p = node.p or {}
+		local act = p.actions and p.actions.click
+		if p.on and act and string.find(act, "prs.scope=", 1, true) then return act end
+		for _, child in node.c or {} do
+			local found = chosen(child)
+			if found then return found end
+		end
+		return nil
 	end
-	check(string.find(visible_text(tree), "Showing All PRs", 1, true) ~= nil, "Visible PR scope matches the committed query")
+	check(chosen(tree) == "prs.scope=all", "Visible PR scope matches the committed query")
 end
 Store.dispatch(s, nil, "prs.filters", nil)
 check(s.modal == "prsfilters", "Filter action opens the PR query modal")

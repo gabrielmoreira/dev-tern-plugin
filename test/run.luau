@@ -595,7 +595,7 @@ do
 	for _, f in s.folders["from-plugin"] or {} do
 		found[f.name] = f.git
 	end
-	check("folders ws.md does not list are shown", has(ft, "OTHER FOLDERS") and found.notes == false and found["local-repo"] == true, ft)
+	check("folders ws.md does not list are shown", has(ft, "Other folders") and found.notes == false and found["local-repo"] == true, ft)
 	check("plain folder told apart from a git repository", has(ft, "plain folder · not in ws.md"), ft)
 	check("files and .local are not listed", found["loose.txt"] == nil and found[".local"] == nil, serde.encode("json", found))
 	check("repository with no commits", has(ft, "git repository · nothing committed"), ft)
@@ -726,7 +726,7 @@ do
 	m = s.mirrors[1]
 	check("dev still lists it; marked unlinked", m and m.linked == false, serde.encode("json", s.mirrors))
 	local t2, main2 = screen_text(s)
-	check("unlinked row says so and has no sync button", has(t2, "unlinked") and not actions(main2)["mirror.sync=" .. m.name], t2)
+	check("unlinked row says so and has no sync button", has(t2, "Unlinked") and not actions(main2)["mirror.sync=" .. m.name], t2)
 	before = #Shim.runs
 	click(s, "mirror.sync=" .. m.name)
 	Shim.settle()
@@ -861,15 +861,15 @@ do
 	Shim.commands.sidebar.run(cx)
 	Shim.settle()
 	local pane, entry = next(cx.native_panes)
-	check("sidebar is an editable native navigator", entry ~= nil and has_kind(entry.view.main, "input"))
-	local t = entry and table.concat(texts(entry.view.main), "\n") or ""
+	check("sidebar is an editable native navigator", entry ~= nil and has_kind(entry.model.main, "input"))
+	local t = entry and table.concat(texts(entry.model.main), "\n") or ""
 	check("sidebar lists workspaces", has(t, "alpha-seed"), t)
-	check("sidebar no duplicate keys", entry and #duplicate_keys(entry.view.main) == 0)
+	check("sidebar no duplicate keys", entry and #duplicate_keys(entry.model.main) == 0)
 	local before = #Shim.runs
-	cx.session:event(pane, { ev = "action", act = "refresh" })
+	cx.hosts:send(nil, { pane = pane, event = { ev = "action", act = "refresh" } })
 	Shim.settle()
 	check("sidebar refresh reloads the workspace inventory", #Shim.runs > before and names(entry.state.store)["alpha-seed"])
-	cx.session:event(pane, { ev = "action", act = "open", value = "alpha-seed" })
+	cx.hosts:send(nil, { pane = pane, event = { ev = "action", act = "open", value = "alpha-seed" } })
 	local destination = cx.record.picks[#cx.record.picks]
 	check("open asks for a session without creating one on cancellation", destination and has(destination.placeholder, "alpha-seed") and #cx.record.sessions == 0)
 	-- Route from the block.
@@ -880,7 +880,7 @@ do
 	-- Description: a prompt in the window, then ws.md through the live document, even while it is open with
 	-- unsaved edits.
 	local function act_sidebar(name: string, value: string)
-		cx.session:event(pane, { ev = "action", act = name, value = value })
+		cx.hosts:send(nil, { pane = pane, event = { ev = "action", act = name, value = value } })
 		Shim.settle()
 	end
 	act_sidebar("manifest", "alpha-seed")
@@ -942,20 +942,20 @@ do
 	local state = def.init(bcx, { "create" }, nil)
 	Shim.settle()
 	check("block loaded workspaces", names(state.store)["alpha-seed"], state.store.load_error and serde.encode("json", state.store.load_error))
-	local view = def.view(state, bcx)
+	local view = def.model(state, bcx)
 	check("create dialog renders above the inventory", view.layer ~= nil and has_kind(view.layer, "input") and names(state.store)["alpha-seed"])
 	check("dialog no duplicate keys", #duplicate_keys(view.layer) == 0, table.concat(duplicate_keys(view.layer), ", "))
 	local function type_into(key: string, text: string)
 		local f = state.fields[key]
-		def.event(state, { ev = "edit", id = "layer.dialog.form." .. key, from = 0, to = 0, len = 0, text = text }, bcx)
+		def.event(state, { ev = "input", key = key, value = text }, bcx)
 		return f
 	end
 	local renders_before = bcx.renders
 	type_into("f_name", "alpha-seed")
 	check("an edit draws the form again", bcx.renders > renders_before, tostring(bcx.renders))
-	local taken = def.view(state, bcx).layer
+	local taken = def.model(state, bcx).layer
 	check("typing an existing name warns and offers to open it", has(table.concat(texts(taken), "\n"), "A workspace named alpha-seed already exists") and actions(taken)["ws=alpha-seed"] ~= nil, table.concat(texts(taken), "\n"))
-	def.event(state, { ev = "edit", id = "layer.dialog.form.f_name", from = 0, to = #"alpha-seed", len = #"alpha-seed", text = "typed-in-block" }, bcx)
+	def.event(state, { ev = "input", key = "f_name", value = "typed-in-block" }, bcx)
 	check("editing replaces the candidate workspace name", state.fields.f_name.text == "typed-in-block", state.fields.f_name.text)
 	type_into("f_desc", "from the form")
 	def.key(state, { name = "enter" }, bcx)
@@ -978,7 +978,7 @@ do
 	check("escape leaves the completed dialog closed", state.store.modal == nil)
 
 	def.event(state, { ev = "action", act = "create" }, bcx)
-	check("create description uses a wrapping editor in the dialog", has_kind(def.view(state, bcx).layer, "editor"))
+	check("create description uses a wrapping editor in the dialog", has_kind(def.model(state, bcx).layer, "editor"))
 	type_into("f_desc", "linha um\r\nlinha dois")
 	check("a line break typed in the description becomes a space", state.fields.f_desc.text == "linha um linha dois", state.fields.f_desc.text)
 	def.key(state, { name = "escape" }, bcx)
@@ -1000,12 +1000,12 @@ do
 	local count = #cx.record.blocks
 	Shim.commands.settings.run(cx)
 	Shim.settle()
-	check("Settings overlays the existing navigator without another pane", #cx.record.blocks == count and has_kind(entry.view.layer, "overlay"))
+	check("Settings overlays the existing navigator without another pane", #cx.record.blocks == count and has_kind(entry.model.layer, "overlay"))
 	entry.def.event(entry.state, { ev = "action", act = "surface", value = "panel" }, entry.cx)
 	check("panel preference preserves the same navigator", Shim.kv.surface == "panel" and #cx.record.blocks == count and cx.native_panes[pane] == entry)
 	entry.def.key(entry.state, { name = "escape" }, entry.cx)
 	entry.cx:render()
-	check("Escape dismisses settings without destroying the inspected screen", not has_kind(entry.view.layer, "overlay") and entry.info.parked ~= true)
+	check("Escape dismisses settings without destroying the inspected screen", not has_kind(entry.model.layer, "overlay") and entry.info.parked ~= true)
 	entry.info.title = "A title is not a block identifier"
 	Shim.commands.open.run(cx)
 	check("Open reuses the registered native block regardless of title", #cx.record.blocks == count)
@@ -1016,7 +1016,7 @@ do
 	Shim.settle()
 	local restored, visible = next(cx.native_panes)
 	check("Show returns to one usable workspace list", visible and not visible.info.parked
-		and not next(cx.native_panes, restored) and has_kind(visible.view.main, "input") and visible.state.store.screen == "home")
+		and not next(cx.native_panes, restored) and has_kind(visible.model.main, "input") and visible.state.store.screen == "home")
 end
 
 section("files through dev, when dev offers them")

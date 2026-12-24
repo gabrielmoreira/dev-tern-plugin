@@ -28,10 +28,9 @@ local panel = Shim.blocks.panel
 local cx = { pane = 9811, render = function() end, frame = function() end, open = function() end, copy = function() end, toast = function() end }
 Shim.panes = { { pane = cx.pane } }
 local state = panel.init(cx, { "create" }, nil)
-local function action(act, value) panel.event(state, { ev = "action", act = act, value = value }, cx) return panel.view(state, cx) end
+local function action(act, value) panel.event(state, { ev = "action", act = act, value = value }, cx) return panel.model(state, cx) end
 local function edit(key, text)
-	local current = state.fields[key].text
-	panel.event(state, { ev = "edit", id = "layer.dialog.form." .. key, from = 0, to = #current, len = #current, text = text, cursor = #text }, cx)
+	panel.event(state, { ev = "input", key = key, value = text }, cx)
 end
 local function has(node, wanted)
 	if type(node) ~= "table" then return false end
@@ -48,7 +47,7 @@ local function find_action(node, wanted)
 	end
 	return nil
 end
-panel.view(state, cx)
+panel.model(state, cx)
 action("src", "repositories")
 action("select.open", "create.repositories")
 action("select.item", "1")
@@ -98,7 +97,7 @@ edit("f_name", "forms-workspace")
 edit("f_desc", "Reviewed form fixture")
 action("submit")
 assert(state.store.creation and #previews == 1 and #previews[1].repositories == 4, "Review resolves every selected and manual tuple without deduplication")
-assert(has(panel.view(state, cx).layer, "repository.customize"), "Resolved mounts offer a draft customization path")
+assert(has(panel.model(state, cx).layer, "repository.customize"), "Resolved mounts offer a draft customization path")
 
 local name, description = state.store.creation.data.name, state.store.creation.data.description
 action("repository.customize")
@@ -124,7 +123,7 @@ local previous_query = table.clone(state.store.pr_query)
 local old_reads = #pr_reads
 edit("f_pr_repo", "repo-42")
 edit("f_pr_label", "needs-review")
-local conflict = find_action(panel.view(state, cx).layer, "submit")
+local conflict = find_action(panel.model(state, cx).layer, "submit")
 assert(conflict and conflict.p.disabled ~= nil, "A label cannot be applied with repository or workspace filters")
 edit("f_pr_label", "")
 edit("f_pr_provider", "ado")
@@ -144,7 +143,7 @@ assert(applied.scope == "all" and applied.status == "completed" and applied.repo
 action("prs.live")
 assert(state.store.busy.pull_requests and held_pr ~= nil, "Precondition: the live PR read is in flight")
 action("prs.filters")
-local busy_apply = find_action(panel.view(state, cx).layer, "submit")
+local busy_apply = find_action(panel.model(state, cx).layer, "submit")
 assert(busy_apply and busy_apply.p.disabled ~= nil, "PR filter Apply stays disabled while a read is busy")
 action("modal.close")
 held_pr({ ok = true, value = {} }, cx)

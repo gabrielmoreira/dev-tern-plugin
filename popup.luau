@@ -1,139 +1,130 @@
 --!nonstrict
--- The status-bar popup's bridge. A Tern package with any UI entry must draw every block through it, so the popup
--- lives in the companion package `popover/` while dev keeps its host-drawn blocks. dev owns the data and every
--- action; the companion only draws. They meet in files under dev's data directory, versioned by PROTOCOL:
---   companion.json  {protocol, dir}       the companion, written when it loads (dir: its package directory)
---   model.json      {protocol, model}     dev, before `plugin.devcli-popover.toggle` or `.refresh`
---   request.json    {protocol, act, id}   the companion, before `plugin.devcli.popover_request`
+-- The workspaces popup over the status-bar widget: every dev root's workspaces with their agents, drawn by panel.luau
+-- like the panel's own list. This half only builds node trees from the window's inventory; window.luau mounts it and
+-- runs what a click asks for.
 local Store = require("./store")
 local View = require("./view")
 
+local ui = tern.ui
 local Popup = {}
-Popup.PROTOCOL = 1
-Popup.COMPANION = "devcli-popover"
 
-local GROUP_TITLE = { attention = "Needs attention", working = "Working", open = "Open in Tern", other = "Other workspaces" }
-local GROUP_RANK = { attention = 1, working = 2, open = 3, other = 4 }
-local MAX_BYTES = 4 * 1024 * 1024
-
-local function dir(): string?
-	local data = tern.plugin.data
-	return if type(data) == "string" and data ~= "" then data .. "/popover" else nil
-end
-
-local function read_json(path: string)
-	local ok, text = pcall(tern.fs.read, path, MAX_BYTES)
-	if not ok or type(text) ~= "string" then return nil end
-	local decoded, value = pcall(tern.json.decode, text)
-	return if decoded and type(value) == "table" then value else nil
-end
-
--- True when a companion speaking this protocol is still installed; a removed package leaves its record behind.
-function Popup.available(): boolean
-	local base = dir()
-	local record = base and read_json(base .. "/companion.json")
-	if not record or record.protocol ~= Popup.PROTOCOL or type(record.dir) ~= "string" then return false end
-	local ok, exists = pcall(tern.fs.exists, record.dir .. "/plugin.toml")
-	return ok and exists == true
-end
-
--- The popup's rows: the hover inventory grouped like the sidebar, with every observed agent under its workspace.
--- `targets` maps each row id the popup can send back to the workspace (and agent pane) it acts on.
-function Popup.model(inventory, observation, focused: number?, sort: string?, partial: boolean, stale: boolean)
-	sort = if Store.workspace_sorts[sort] then sort else "activity"
-	local presence = Store.match_presence(inventory or {}, observation)
-	local names, rows, targets = {}, {}, {}
-	for _, w in inventory or {} do
-		local key = string.lower(w.name)
-		names[key] = (names[key] or 0) + 1
-	end
-	for _, w in inventory or {} do
-		local entry = presence[Store.norm(w.path)]
-		local current = false
-		for _, d in (entry and entry.destinations) or {} do
-			if d.pane == focused then current = true end
-		end
-		local group = if not entry then "other" elseif not entry.agent then "open" elseif entry.attention > 0 then "attention" else "working"
-		local agents = {}
-		local list = table.clone((entry and entry.agents) or {})
-		table.sort(list, Store.agent_before)
-		for _, a in list do
-			local target = table.clone(w)
-			target.agent_pane = a.pane
-			local id = w.row_id .. "-" .. tostring(a.pane)
-			targets[id] = target
-			table.insert(agents, {
-				id = id, name = tostring(a.name or "Agent"), status = View.agent_status(a) or "", age = View.agent_age(a.at),
-				tone = if a.state == "working" then "accent" elseif a.state == "done" then "ok" else "warn",
-			})
-		end
-		targets[w.row_id] = w
-		table.insert(rows, {
-			id = w.row_id, w = w, group = group, current = current, observed = entry ~= nil, agent = entry and entry.agent,
-			name = w.name, root = if names[string.lower(w.name)] > 1 then w.root_label else nil,
-			status = if current then "Current"
-				elseif entry and not entry.agent then tostring(entry.count) .. (if entry.count == 1 then " tab" else " tabs")
-				else "",
-			tone = if current then "accent" else "muted",
-			agents = agents,
-		})
-	end
-	table.sort(rows, function(a, b)
-		if sort == "activity" then
-			if a.group ~= b.group then return GROUP_RANK[a.group] < GROUP_RANK[b.group] end
-			if Store.agent_before(a.agent, b.agent) then return true end
-			if Store.agent_before(b.agent, a.agent) then return false end
-			if a.current ~= b.current then return a.current end
-		elseif sort == "created" then
-			local x, y = tostring(a.w.createdAt or ""), tostring(b.w.createdAt or "")
-			if x ~= y then return x > y end
-		end
-		local la, lb = string.lower(a.name), string.lower(b.name)
-		if la ~= lb then return la < lb end
-		return a.w.path < b.w.path
-	end)
-	local groups, last = {}, nil
-	for _, r in rows do
-		local g = if sort == "activity" then r.group else "all"
-		if not last or last.id ~= g then
-			last = { id = g, title = if sort == "activity" then GROUP_TITLE[g] else nil, tone = if g == "attention" then "warn" else "muted", rows = {} }
-			table.insert(groups, last)
-		end
-		r.w, r.agent, r.group = nil, nil, nil
-		table.insert(last.rows, r)
-	end
-	for _, g in groups do
-		if g.title and g.id ~= "other" then g.title ..= " · " .. tostring(#g.rows) end
-	end
-	local sorts = {}
-	for _, id in { "activity", "name", "created" } do
-		table.insert(sorts, { id = id, label = if id == "activity" then "Activity" elseif id == "name" then "Name" else "Newest" })
-	end
+-- What the popup remembers while it is open. The field names are the store's, so View reads it like one.
+function Popup.new()
 	return {
-		sort = sort, sorts = sorts, groups = groups, loading = inventory == nil,
-		summary = tostring(#rows) .. (if #rows == 1 then " workspace" else " workspaces")
-			.. (if partial then " · partial" else "") .. (if stale then " · updating…" else ""),
-	}, targets
+		popup = true, filter = "", pages = {}, status = {}, folders = {}, workspaces = {},
+		focus = { n = 1, key = "f_filter" },
+	}
 end
 
-function Popup.write(model): boolean
-	local base = dir()
-	if not base then return false end
-	return pcall(function()
-		tern.fs.mkdir(base)
-		tern.fs.write(base .. "/model.json", tern.json.encode({ protocol = Popup.PROTOCOL, model = model }))
-	end)
+-- Reads the shared preferences and takes the window's latest inventory and observation.
+-- `inventory` is nil until the first read answers; `focused` is the pane whose workspace counts as current.
+function Popup.load(p, inventory, observation, focused: number?)
+	Store.preferences(p, "popup_style")
+	p.loading = inventory == nil
+	p.presence = observation
+	if inventory and p.workspaces ~= inventory then
+		p.workspaces, p.twins = inventory, {}
+		local seen = {}
+		for _, w in inventory do
+			local name = string.lower(w.name)
+			p.twins[name], seen[name] = seen[name], true
+		end
+	end
+	p.active_ws = nil
+	for _, w in p.workspaces do
+		local entry = Store.presence_for(p, w)
+		for _, d in (entry and entry.destinations) or {} do
+			if d.pane == focused then p.active_ws = View.id(w) end
+		end
+	end
 end
 
--- The companion's pending request, consumed so a repeated action cannot replay it.
-function Popup.take_request(): { act: string, id: string }?
-	local base = dir()
-	if not base then return nil end
-	local path = base .. "/request.json"
-	local request = read_json(path)
-	pcall(tern.fs.remove, path)
-	if not request or request.protocol ~= Popup.PROTOCOL or type(request.act) ~= "string" then return nil end
-	return { act = request.act, id = if type(request.id) == "string" then request.id else "" }
+-- The model of panel.luau. `failures` names the roots whose read failed; `stale` says the rows come from the last window.
+function Popup.model(p, failures: { string }, stale: boolean)
+	local page = View.page(p, "home")
+	local body = {}
+	if #failures > 0 then
+		table.insert(body, View.with(View.hint("Some workspaces could not be read, so this list may be incomplete."), { title = table.concat(failures, "\n") }))
+	end
+	if p.loading then
+		table.insert(body, ui.progress(nil, "Reading workspaces…"))
+	elseif page.of == 0 then
+		if #failures == 0 then
+			table.insert(body, View.empty("layers", "No workspaces yet", "A workspace holds the repositories of one task, each on its own branch.",
+				View.button("New workspace", "create", { icon = "plus", variant = "primary" })))
+		end
+	elseif page.total == 0 then
+		table.insert(body, View.empty("search", "No matching workspaces", "The filter looks at names, folders, descriptions and agents."))
+	else
+		table.insert(body, View.list("ws-list", page.rows, page.headings, function(w) return View.workspace_row(p, w, page.date[w]) end))
+		local pager = View.pager("home", page)
+		if pager then table.insert(body, pager) end
+	end
+	local count = if p.loading then "" else View.counted(page, "workspace", "workspaces") .. (if stale then ", updating…" else "")
+	local tools = View.with(ui.row({
+		View.sort_menu(p),
+		View.button("", "create", { icon = "plus", variant = "quiet", key = "create", title = "New workspace" }),
+	}), { role = View.role("tools") })
+	return {
+		main = View.with(ui.col({
+			View.with(ui.row({ View.with(ui.text("Workspaces"), { role = View.role("screen") }), tools }), { role = View.role("header"), key = "header" }),
+			ui.node("input", { key = "f_filter", text = p.filter, n = p.heard, placeholder = "Filter workspaces and agents", aria = "Filter workspaces and agents", icon = "search" }),
+			View.with(ui.col(body), { role = View.role("body"), key = "body" }),
+			View.with(ui.row({
+				View.with(ui.text(ui.span(count, "muted")), { class = "count-text" }),
+				View.button("Search all…", "all", { variant = "quiet", title = "All workspaces in Tern's picker" }),
+				View.button("Open dev", "panel", {}),
+			}), { role = View.role("popup-foot"), key = "foot" }),
+		}), { role = View.role("popup"), key = "popup" }),
+		layer = ui.col({}), keys = { "up", "down" }, focus = p.focus, popover = true,
+		cursor = if p.cursor then "ws:" .. p.cursor else nil,
+	}
+end
+
+-- Applies what only changes the popup. Returns true to redraw it, or the action and its value for the window to run.
+function Popup.event(p, ev): (boolean | string | nil, string?)
+	local edit = string.match(ev.ev, "^input:(%d+)$")
+	if edit and ev.key == "f_filter" then
+		p.heard = tonumber(edit)
+		p.filter, p.cursor, p.pages.home = ev.value, nil, 1
+		return true
+	elseif ev.ev == "key" then
+		local order = View.order(p)
+		local at = table.find(order, p.cursor)
+		if ev.value == "up" or ev.value == "down" then
+			if #order == 0 then return nil end
+			local step = if ev.value == "down" then 1 else -1
+			p.cursor = if at then order[math.clamp(at + step, 1, #order)] elseif step > 0 then order[1] else order[#order]
+			return true
+		elseif ev.value == "enter" then
+			local id = if at then p.cursor else order[1]
+			for _, w in p.workspaces do
+				if View.id(w) == id then return if Store.presence_for(p, w) then "presence" else "open", id end
+			end
+		end
+		return nil
+	elseif ev.ev ~= "action" then
+		return nil
+	end
+	local act, value = string.match(ev.value, "^([^=]*)=(.*)$")
+	act = act or ev.value
+	if act == "ws.sort" and Store.workspace_sorts[value] then
+		p.cursor, p.pages.home = nil, 1
+		tern.kv.set("workspace_sort", value)
+	elseif act == "ws.moments" then
+		tern.kv.set("workspace_moments", not p.workspace_moments)
+	elseif act == "ws.peek" then
+		p.peek = if p.peek == value then nil else value
+		return true
+	elseif act == "page" then
+		p.pages.home, p.cursor = tonumber(string.match(value, ":(%d+)$")), nil
+		return true
+	else
+		return act, value
+	end
+	tern.kv.set("changed", tern.now())
+	p.focus = { n = p.focus.n + 1, key = "f_filter" } -- the menu that had the focus is gone
+	return true
 end
 
 return Popup

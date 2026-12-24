@@ -5,7 +5,7 @@ Browse workspaces, mirrors, files, pull requests and work items from a sidebar, 
 workspaces without leaving your terminal.
 
 <p align="center">
-  <img src="docs/screenshot.png" alt="The dev sidebar listing workspaces, mounts and their status" width="415">
+  <img src="docs/screenshot.png" alt="The dev sidebar: workspaces grouped by what needs you, with their agents and status" width="395">
 </p>
 
 ## Features
@@ -22,7 +22,7 @@ workspaces without leaving your terminal.
 
 ## Requirements
 
-- Tern with plugin support
+- Tern 1.0.2 or later
 - The [`dev` CLI](https://github.com/gabrielmoreira/dev-cli) installed. Run `dev doctor` to check its prerequisites.
 
 ## Install
@@ -37,15 +37,12 @@ Update with `--force`:
 tern plugin install github.com/gabrielmoreira/dev-tern-plugin --force
 ```
 
-The workspaces popup is a separate package in this repository. Tern requires a package with a popup
-to draw all its blocks the popup's way, so it cannot live in the same package as the navigator.
-Install it too:
+If you installed the separate `devcli-popover` package of an earlier version, remove it: the popup is part of
+this package now.
 
 ```sh
-tern plugin install github.com/gabrielmoreira/dev-tern-plugin/popover
+tern plugin remove devcli-popover
 ```
-
-Without it, clicking the widget opens dev. Update both packages together.
 
 Then add the **dev** widget from Tern's widget editor.
 

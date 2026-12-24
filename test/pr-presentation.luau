@@ -79,7 +79,7 @@ s.screen = "pr"
 s.pr = { data = { id = 42, title = "Detail", repository = "api", project = "North", createdAt = iso(now - 3605), updatedAt = iso(now - 125), url = "https://example.test/42" } }
 local detail = inspect((View.render(s, {})))
 local detail_text = table.concat(detail.text, "\n")
-assert(string.find(detail_text, "#42", 1, true) and string.find(detail_text, iso(now - 3605), 1, true) and string.find(detail_text, iso(now - 125), 1, true), "Detail exposes the ID and full absolute timestamps")
+assert(string.find(detail_text, "#42", 1, true) and string.find(detail_text, os.date("!%Y-%m-%d %H:%M UTC", now - 3605), 1, true) and string.find(detail_text, os.date("!%Y-%m-%d %H:%M UTC", now - 125), 1, true), "Detail exposes the ID and both absolute timestamps")
 print("PR presentation passed")
 
 s.pr.data.updatedAt = nil

@@ -14,8 +14,7 @@ local function optional(value)
 	return if text == "" then nil else text
 end
 function Forms.set_field(state, key, text)
-	local value = tostring(text or "")
-	state.fields[key] = { text = value, cursor = #value }
+	state.fields[key] = { text = tostring(text or "") }
 end
 local function field(state, key)
 	return state.fields[key].text
@@ -107,11 +106,15 @@ local function filtered(state)
 	end
 	return result
 end
+-- Moves the panel's focus to a field; the counter tells a repeated request from an old one.
+function Forms.focus(state, key)
+	state.focus_field = key
+	state.focus = { key = key, n = (state.focus and state.focus.n or 0) + 1 }
+end
 local function close_picker(state)
 	local target = state.picker and state.picker.return_field
 	state.picker = nil
-	state.focus_field = target
-	if target then state.cx:frame({ { "focus", "layer.dialog.form." .. target } }) end
+	Forms.focus(state, target)
 end
 local function open_picker(state, kind)
 	local s, items, values = state.store, {}, {}
@@ -145,8 +148,7 @@ local function open_picker(state, kind)
 	elseif kind == "create.labels" then values = table.clone(state.form.labels) end
 	state.picker = { kind = kind, items = items, values = values, multi = kind == "create.repositories" or kind == "create.labels", cursor = 1, limit = 40, return_field = state.focus_field }
 	Forms.set_field(state, "f_pick", "")
-	state.focus_field = "f_pick"
-	state.cx:frame({ { "focus", "layer.dialog.form.f_pick" } })
+	Forms.focus(state, "f_pick")
 end
 local function invalidate(state)
 	if state.store.modal == "create" then Store.invalidate_creation(state.store) end
@@ -338,7 +340,7 @@ local function member_form(state, input)
 	if f.member_kind == "label" then
 		append(kids, { label("Label"), input(state, "f_label", "team:api", "Workset label"), View.button("Choose label…", "select.open=member.label", { variant = "quiet" }) })
 	else
-		append(kids, { label("Repository"), input(state, "f_repo", "Repository URL, path or known name", "Repository"), View.button("Choose repository…", "select.open=member.source", { variant = "quiet" }), label("Branch, tag or revision"), input(state, "f_branch", "Remote default", "Repository revision"), label("Mount path"), input(state, "f_path", "Derived from the repository", "Mount path") })
+		append(kids, { label("Repository"), input(state, "f_repo", "URL, local path, or a name dev knows", "Repository"), View.button("Choose repository…", "select.open=member.source", { icon = "search", variant = "quiet" }), label("Branch, tag or revision"), input(state, "f_branch", "Remote default", "Repository revision"), label("Mount path"), input(state, "f_path", "Derived from the repository", "Mount path") })
 	end
 	append(kids, { label("Reason (optional)"), input(state, "f_reason", "Why this task needs it", "Member reason") })
 	if f.member_kind ~= "label" then
@@ -434,7 +436,7 @@ function Forms.render(state, input, editor)
 	elseif s.modal == "live" then
 		kids = { View.hint("Choose the " .. tostring(s.live_selection and s.live_selection.field or "connection") .. " for this fetch. Your provider configuration stays unchanged."), View.button("Choose…", "select.open=live", { variant = "primary" }) }
 	else
-		kids = { label("Repository"), input(state, "f_repo", "URL, local path, or a name dev knows", "Repository"), View.button("Choose repository…", "select.open=add.repo", { variant = "quiet" }), label("Branch (optional)"), input(state, "f_branch", "Remote default branch", "Branch"), label("Mount path (optional)"), input(state, "f_path", "Derived from the repository", "Mount path"), View.button("Read-only mount", "readonly", { on = state.form.readonly, variant = "quiet" }) }
+		kids = { label("Repository"), input(state, "f_repo", "URL, local path, or a name dev knows", "Repository"), View.button("Choose repository…", "select.open=add.repo", { icon = "search", variant = "quiet" }), label("Branch (optional)"), input(state, "f_branch", "Remote default branch", "Branch"), label("Mount path (optional)"), input(state, "f_path", "Derived from the repository", "Mount path"), View.button("Read-only mount", "readonly", { check = state.form.readonly, variant = "quiet", title = "dev ws update skips a read-only mount" }) }
 	end
 	if not s.creation and (s.modal == "create" or s.modal == "add" or (s.modal == "workset" and state.form.member_kind)) then
 		if s.catalog_error then table.insert(kids, View.hint("Cached suggestions could not be read. Manual repository URLs and paths still work."))

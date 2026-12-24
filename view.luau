@@ -1,19 +1,24 @@
 --!nonstrict
--- Node trees for the navigator block. A fixed toolbar, the native collection filter and the alerts sit above one
+-- Node trees for the navigator block. An icon rail beside a fixed header, the collection filter and the alerts, above one
 -- scrolling `devcli.body`. The host hands in the native inputs (`opts.filter`, `opts.query`, `opts.ask`);
 -- New, Add and Settings are composed by the host into the block's overlay, never into this tree. Every click is
 -- an action `name` or `name=value`; Tern splits `=` into `act` and `value`.
 
 local Store = require("./store")
 local Redaction = require("./redaction")
+local Moments = require("./moments")
 
 local ui = tern.ui
 local View = {}
 
 local PAGE = 50 -- rows per presentation page; filtering always runs over the whole inventory first
-local MAX_DESC = 60 -- one line in a narrow sidebar; the full text is on the workspace screen
-local MAX_NAME = 32 -- the row's tooltip carries the full name
+local MAX_DESC = 160 -- one line of a row; the panel's width shortens it further, this only bounds the text sent
 local DIR_PAGE = 100 -- entries drawn per folder page; Prev/Next reach the rest
+
+-- What an action names a workspace by. The panel shows one root, so its name; the popup lists every root, so its row id.
+function View.id(w): string
+	return tostring(w.row_id or w.name)
+end
 
 local function role(name: string): string
 	return "devcli." .. name
@@ -48,14 +53,19 @@ local function act(name: string, value: string?): string
 	return name
 end
 
+local function plural(n: number, one: string, many: string): string
+	return string.format("%d %s", n, if n == 1 then one else many)
+end
+
+-- A plain node, not ui.button: panel.luau draws it and knows variants and marks (seg, tab, tick, tone) Tern's own does not.
 local function button(text: string, action: string?, props: { [string]: any }?)
-	local p = { actions = { click = action }, size = "sm" }
+	local p = { text = text, actions = { click = action }, size = "sm" }
 	if props then
 		for k, v in props do
 			p[k] = v
 		end
 	end
-	return ui.button(text, p)
+	return ui.node("button", p)
 end
 
 local function short_sha(sha: string?): string
@@ -216,63 +226,135 @@ end
 -- Screens that list a paged collection, and the top-level destination each screen belongs to.
 local COLLECTION = { home = "home", worksets = "worksets", mirrors = "mirrors", prs = "prs", wis = "wis" }
 local TOP = { home = "home", ws = "home", worksets = "worksets", mirrors = "mirrors", mirror = "mirrors", search = "mirrors", prs = "prs", pr = "prs", wis = "wis", wi = "wis" }
-local NAV = { { "Workspaces", "home" }, { "Worksets", "worksets" }, { "Mirrors", "mirrors" }, { "PRs", "prs" }, { "Work items", "wis" } }
+local NAV = {
+	{ "Workspaces", "home", "layers" }, { "Pull requests", "prs", "merge" }, { "Work items", "wis", "list-checks" },
+	{ "Mirrors", "mirrors", "database" }, { "Worksets", "worksets", "grid" },
+}
 
--- The persistent toolbar: root, reload, New, Settings; then the four top-level collections and provider sync.
-local function toolbar(s)
-	local entry = Store.root_entry(s, s.active_root)
-	local root_label = if entry then tostring(entry.alias) else "root"
-	local is_default = entry ~= nil and entry.isDefault == true
+-- The icon rail: the top-level collections, and Settings at the bottom. The only loud count is agents waiting for you.
+local function rail(s)
 	local top = TOP[s.screen]
-	local nav = {}
+	local waiting = 0
+	for _, entry in Store.presence_map(s) do waiting += entry.attention end
+	local kids = {}
 	for _, item in NAV do
-		table.insert(nav, button(item[1], item[2], { variant = "quiet", on = top == item[2], key = "nav-" .. item[2] }))
+		local count = if item[2] == "home" then waiting elseif item[2] == "prs" and s.prs then #s.prs else 0
+		local note = if count == 0 then "" elseif item[2] == "home"
+			then "\n" .. plural(count, "agent needs you", "agents need you") else "\n" .. tostring(count) .. " loaded"
+		table.insert(kids, button("", item[2], {
+			icon = item[3], variant = "quiet", on = top == item[2], title = item[1] .. note, key = "nav-" .. item[2],
+			tone = if item[2] == "home" then "warning" else nil,
+			count = if count == 0 then nil elseif count > 99 then "99+" else count,
+		}))
 	end
-	local bar = with(ui.row({
+	table.insert(kids, with(ui.col({}), { role = role("rail-gap") }))
+	table.insert(kids, button("", "settings", { icon = "sliders", variant = "quiet", title = "Settings", key = "settings" }))
+	return with(ui.col(kids), { role = role("rail"), key = "rail" })
+end
+
+local function reload_button(s)
+	local worksets = s.screen == "worksets"
+	return button("", if worksets then "worksets.refresh" else "refresh", {
+		icon = "refresh", variant = "quiet", key = "reload",
+		title = "Reload from dev" .. (if s.loaded_at then "\nLast read at " .. os.date("%H:%M", s.loaded_at) else ""),
+		busy = if worksets then s.busy.worksets ~= nil else s.loading,
+	})
+end
+
+-- The fixed header of a collection: its name, the root it reads, everything rarely needed in one menu, reload and New.
+local function header(s)
+	local entry = Store.root_entry(s, s.active_root)
+	local is_default = entry ~= nil and entry.isDefault == true
+	local title = "Workspaces"
+	for _, item in NAV do
+		if item[2] == s.screen then title = item[1] end
+	end
+	local new = if s.screen == "worksets" then { "workset.new", "New workset" }
+		elseif s.screen == "mirrors" then { "mirror.add", "Add a mirror (dev mirror add)" }
+		else { "create", "New workspace" }
+	return with(ui.row({
+		with(ui.text(ui.span(title)), { role = role("screen") }),
 		with(ui.row({
-			with(ui.badge(root_label, if is_default or not entry then "accent" else "warning"), {
-				actions = { click = "roots" },
-				title = "dev root: "
-					.. tostring(s.active_root or "?")
-					.. (if is_default then " (default)" elseif entry then " (not the default)" else "")
-					.. "\nClick to choose another root",
-				key = "root",
+			button(if entry then tostring(entry.alias) else "root", "roots", {
+				variant = "quiet", key = "root-badge", tone = if is_default or not entry then nil else "warning",
+				title = "dev root: " .. tostring(s.active_root or "?")
+					.. (if is_default then " (default)" elseif entry then " (not the default)" else "") .. "\nClick to choose another root",
 			}),
-		}), { role = role("title") }),
-		with(ui.row({
-			button("Sync", "sync.data", {
-				variant = "quiet", key = "sync",
-				title = "Sync providers (dev sync data): repository lists, pull requests and work items",
+			ui.node("menu", { key = "tools", icon = "more", title = "More" }, {
+				button("Sync providers", "sync.data", {
+					icon = "download", variant = "quiet", key = "sync",
+					title = "dev sync data: repository lists, pull requests and work items",
+				}),
+				button("Search code", "search", { icon = "search", variant = "quiet", title = "Search the code in your mirrors (dev qmd search)" }),
+				button("Choose dev root", "roots", { icon = "database", variant = "quiet" }),
 			}),
-			button("", "refresh", { icon = "refresh", variant = "quiet", title = "Reload from dev", busy = s.loading, key = "reload" }),
-			button("New", if s.screen == "worksets" then "workset.new" else "create", { icon = "plus", variant = "primary", title = if s.screen == "worksets" then "New workset" else "New workspace", key = "new" }),
-			if s.screen ~= "ws" then button("", "settings", { icon = "sliders", variant = "quiet", title = "dev settings", key = "settings" }) else nil,
+			reload_button(s),
+			button("", new[1], { icon = "plus", variant = "default", title = new[2], key = "new" }),
 		}), { role = role("tools") }),
-	}), { role = role("bar"), key = "bar" })
-	return with(ui.col({ bar, with(ui.row(nav), { role = role("nav"), key = "nav" }) }), { role = role("header"), key = "header" })
+	}), { role = role("header"), key = "header" })
 end
 
 local DETAIL_BACK = { ws = "home", mirror = "mirrors", search = "mirrors", pr = "back", wi = "back", roots = "home" }
 local DETAIL_TITLE = { pr = "Pull request", wi = "Work item", search = "Search mirrors", roots = "Dev roots" }
 
--- A fixed back row for every screen that is not one of the four collections.
-local function crumb(s, title: string)
+-- The header of every screen that is not a collection: back, what is open, its own menu and reload.
+local function crumb(s, title: string, menu)
+	local tools = { reload_button(s) }
+	if menu then table.insert(tools, 1, menu) end
 	return with(ui.row({
-		button("←", DETAIL_BACK[s.screen] or "home", { variant = "quiet", title = "Back", key = "back" }),
-		with(ui.text(ui.span(bounded(title, MAX_NAME + 8), "strong")), { role = role("crumb-title") }),
-	}), { role = role("crumb"), key = "crumb" })
+		button("", DETAIL_BACK[s.screen] or "home", { icon = "back", variant = "quiet", title = "Back", key = "back" }),
+		with(ui.text(ui.span(title)), { role = role("screen"), title = title }),
+		with(ui.row(tools), { role = role("tools") }),
+	}), { role = role("header"), key = "header" })
 end
 
-local function section(title: string, count: number?, tail, count_text: string?)
-	local spans = { ui.span(string.upper(title), "muted strong") }
-	if count_text or count then
-		table.insert(spans, ui.span("  " .. (count_text or tostring(count)), "muted"))
-	end
-	local kids = { ui.text(spans) }
-	if tail then
-		table.insert(kids, tail)
-	end
+local function section(title: string, count: number?, tail)
+	local spans = { ui.span(title, "muted") }
+	if count then table.insert(spans, ui.span("  " .. tostring(count), "muted")) end
+	local kids = { with(ui.text(spans), { class = "cut" }) }
+	if tail then table.insert(kids, tail) end
 	return with(ui.row(kids), { role = role("section"), key = "sec-" .. title })
+end
+
+-- One quiet line of a row, shortened by the panel's width: the left part gives way, the right part never does.
+local function sub(left, right: string?)
+	local kids = { with(ui.text(left), { class = "cut" }) }
+	if right then table.insert(kids, with(ui.text(ui.span(right, "muted")), { class = "side" })) end
+	return with(ui.row(kids), { class = "item-sub" })
+end
+
+-- A list row: its title, what matters about it on the right, quiet lines below. `open` is what a click does; `tools` are
+-- icon buttons that show over the right side while the row is hovered or focused; `stay` are always there; `tip` is the
+-- tooltip and carries in full whatever the row shortens.
+local function item(p)
+	local top = {}
+	if p.lead then table.insert(top, p.lead) end
+	table.insert(top, with(ui.text(p.title), { class = "item-title cut" }))
+	if p.state then table.insert(top, with(ui.text(p.state), { class = "side" })) end
+	for _, node in p.stay or {} do table.insert(top, node) end
+	local kids = { with(ui.row(top), { class = "item-top" }) }
+	for _, node in p.lines or {} do table.insert(kids, node) end
+	if p.tools and #p.tools > 0 then table.insert(kids, with(ui.row(p.tools), { class = "item-tools" })) end
+	return with(ui.col(kids), {
+		class = "item" .. (if p.stay then " stay" else ""), key = p.key, role = role(p.role), title = p.tip,
+		actions = if p.open then { click = p.open } else nil,
+	})
+end
+
+-- The rows of one page under their headings. A heading is drawn when it changes, so a page never starts without one.
+local function list(key: string, rows, headings, draw)
+	local kids, last = {}, nil
+	for _, x in rows do
+		local title = headings and headings[x]
+		if title and title ~= last then
+			last = title
+			table.insert(kids, with(ui.text(ui.span(title, if title == "Needs you" then "warning" else "muted")), {
+				role = role("group"), key = "group:" .. title,
+			}))
+		end
+		table.insert(kids, draw(x))
+	end
+	return with(ui.col(kids), { key = key, role = role("list") })
 end
 
 local function lower(value: any): string
@@ -292,6 +374,7 @@ end
 local function workspace_text(s, w): string
 	local out = {}
 	scalars(w, out)
+	for _, a in (Store.presence_for(s, w) or {}).agents or {} do table.insert(out, lower(a.name)) end
 	table.insert(out, lower((Store.health(s, w))))
 	local st = s.status[w.name]
 	local mounts = if st and type(st.data) == "table" and type(st.data.mounts) == "table" then st.data.mounts else {}
@@ -376,8 +459,8 @@ function View.agent_age(at: number?): string?
 	if seconds < 60 then return "<1m" end
 	if seconds < 3600 then return tostring(math.floor(seconds / 60)) .. "m" end
 	local hours = math.floor(seconds / 3600 + 0.5)
-	if hours < 24 then return "~" .. tostring(hours) .. "h" end
-	return "~" .. tostring(math.floor(seconds / 86400 + 0.5)) .. "d"
+	if hours < 24 then return tostring(hours) .. "h" end
+	return tostring(math.floor(seconds / 86400 + 0.5)) .. "d"
 end
 
 local statuses = {
@@ -400,24 +483,16 @@ local function group_of(entry)
 	return if entry.attention > 0 then "attention" else "working"
 end
 
-local function pr_dates(pr)
+
+-- "3d ago, 2026-12-20 13:57 UTC" for a provider's ISO timestamp; the caller has checked that `age` can read it.
+local function pr_date_facts(pr)
 	local items = {}
 	for _, field in { { "Created", pr.createdAt }, { "Updated", pr.updatedAt } } do
 		local relative = age(field[2])
 		if relative then
-			table.insert(items, field[1] .. " " .. relative)
-		elseif field[1] == "Updated" then
-			table.insert(items, "Updated not reported")
-		end
-	end
-	return table.concat(items, " · ")
-end
-
-local function pr_date_facts(pr)
-	local items = {}
-	for _, field in { { "Created", pr.createdAt }, { "Updated", pr.updatedAt } } do
-		if age(field[2]) then
-			table.insert(items, { field[1], field[2] })
+			local day, clock, zone = string.match(field[2], "^(%d+%-%d+%-%d+)T(%d+:%d+)[%d:.]*(.*)$")
+			local exact = if day then day .. " " .. clock .. (if zone == "Z" then " UTC" elseif zone ~= "" then " " .. zone else "") else field[2]
+			table.insert(items, { field[1], relative .. " ago, " .. exact })
 		elseif field[1] == "Updated" then
 			table.insert(items, { "Updated", "Not reported" })
 		end
@@ -426,9 +501,71 @@ local function pr_date_facts(pr)
 end
 
 
+local function decoded(text: string): string
+	return (string.gsub(text, "%%(%x%x)", function(hex) return string.char(tonumber(hex, 16) :: number) end))
+end
+
+-- Who a mirror belongs to: its GitHub owner, or its Azure DevOps project with the organization. Read from the source
+-- URL (never shown: it may carry credentials), else from the checkout's place under mirrors/<host>/. Nil when unknown.
+local function mirror_owner(m): (string?, string?)
+	local url = tostring(m.sourceUrl or "")
+	local host, path = string.match(url, "^%a[%w+.-]*://([^/]+)/(.*)$")
+	if not host then host, path = string.match(url, "^([^/:]+@[^/:]+):(.+)$") end
+	if not host then
+		host, path = string.match((string.gsub(tostring(m.path or ""), "\\", "/")), "/mirrors/([^/]+)/(.+)$")
+	end
+	if not host then return nil end
+	host = string.gsub(string.lower(string.match(host, "([^@]*)$") :: string), ":%d+$", "")
+	local parts = {}
+	for part in string.gmatch(path, "[^/]+") do table.insert(parts, decoded(part)) end
+	if host == "github.com" then return if #parts >= 2 then parts[1] else nil end
+	local organization, project
+	if host == "dev.azure.com" then
+		organization, project = parts[1], parts[2]
+		if project == "_git" then project = parts[3] end -- the project's own repository
+	elseif host == "ssh.dev.azure.com" or host == "vs-ssh.visualstudio.com" then
+		organization, project = parts[2], parts[3]
+	else
+		organization = string.match(host, "^([^.]+)%.visualstudio%.com$")
+		if not organization then return nil end
+		local at = if string.lower(parts[1] or "") == "defaultcollection" then 2 else 1
+		project = parts[at]
+		if project == "_git" then project = parts[at + 1] end
+	end
+	if not organization or not project then return nil end
+	return project, organization
+end
+
+-- The heading of every mirror. Two owners with one name stay apart: the Azure ones then also name their organization.
+local function mirror_headings(mirrors): { [any]: string }
+	local owner, homes, first = {}, {}, {}
+	for _, m in mirrors do
+		local name, organization = mirror_owner(m)
+		if name then
+			local id = lower(name) .. "\n" .. lower(organization)
+			owner[m] = { id = id, name = name, organization = organization }
+			first[id] = first[id] or name
+			homes[lower(name)] = homes[lower(name)] or {}
+			homes[lower(name)][id] = true
+		end
+	end
+	local out = {}
+	for _, m in mirrors do
+		local o = owner[m]
+		if not o then
+			out[m] = "Other mirrors"
+		else
+			local same = homes[lower(o.name)]
+			out[m] = first[o.id] .. (if o.organization and next(same, next(same)) ~= nil then " (" .. o.organization .. ")" else "")
+		end
+	end
+	return out
+end
+
 local function mirror_text(m): string
 	local out = {}
-	for _, v in { m.name, m.branch, m.path } do
+	local name, organization = mirror_owner(m)
+	for _, v in { m.name, m.branch, m.path, name or "", organization or "" } do
 		table.insert(out, lower(v))
 	end
 	return table.concat(out, "\n")
@@ -440,43 +577,86 @@ local function by_name(a, b): boolean
 	return tostring(a.name) < tostring(b.name)
 end
 
--- Every loaded item of `collection` ("home" workspaces, "mirrors", "prs", "wis") whose metadata contains every
--- word of `s.filter`. Pure: runs over the whole inventory, before and independent of presentation paging.
-function View.filtered(s, collection: string): { any }
-	local source, text
-	if collection == "home" or collection == "workspaces" then
-		source = table.clone(s.workspaces)
-		-- Sort before filtering and paging so arrow keys and rows follow the same order.
-		if s.workspace_sort == "name" then
-			table.sort(source, by_name)
-		elseif s.workspace_sort == "created" then
-			local created = {}
-			for _, w in source do created[w] = timestamp(w.createdAt) or 0 end
-			table.sort(source, function(a, b)
-				if created[a] ~= created[b] then return created[a] > created[b] end
-				return by_name(a, b)
-			end)
-		else
-			local seen = Store.presence_map(s)
-			table.sort(source, function(a, b)
-				local x, y = seen[Store.norm(a.path)], seen[Store.norm(b.path)]
-				if not x or not y then
-					if x ~= y then return x ~= nil end
-				else
-					if Store.agent_before(x.agent, y.agent) then return true end
-					if Store.agent_before(y.agent, x.agent) then return false end
+-- Workspaces in the chosen order, and the date the two date orders use. Shared with the status-bar popup.
+-- Status: agents that need you, agents at work, open in Tern, the rest. Recent: the last use or agent activity.
+function View.sort_workspaces(workspaces, seen, sort: string?): ({ any }, { [any]: number })
+	local out, date = table.clone(workspaces), {}
+	if sort == "recent" or sort == "created" then
+		for _, w in out do
+			local created = timestamp(w.createdAt)
+			if sort == "created" then
+				date[w] = created
+			else
+				local entry = seen[Store.norm(w.path)]
+				local used, agent = timestamp(w.lastUsedAt), nil
+				for _, a in entry and entry.agents or {} do
+					if a.at and a.at > (agent or 0) then agent = a.at end
 				end
-				return by_name(a, b)
-			end)
+				date[w] = if used and agent then math.max(used, agent) else used or agent or created
+			end
 		end
+		table.sort(out, function(a, b)
+			local x, y = date[a] or 0, date[b] or 0
+			if x ~= y then return x > y end
+			return by_name(a, b)
+		end)
+	elseif sort == "name" then
+		table.sort(out, by_name)
+	else
+		table.sort(out, function(a, b)
+			local x, y = seen[Store.norm(a.path)], seen[Store.norm(b.path)]
+			if not x or not y then
+				if x ~= y then return x ~= nil end
+			else
+				if Store.agent_before(x.agent, y.agent) then return true end
+				if Store.agent_before(y.agent, x.agent) then return false end
+			end
+			return by_name(a, b)
+		end)
+	end
+	return out, date
+end
+
+local GROUPS = { attention = "Needs you", working = "Working", open = "Open in Tern", other = "Not open" }
+
+-- The heading of every workspace in `sorted`, or nil when this order has none. Always over the whole inventory, so a filter
+-- or a page never renames a group.
+function View.workspace_headings(sorted, seen, date, sort: string?, moments: boolean?)
+	if sort == "name" then return nil end
+	if sort == "recent" or sort == "created" then
+		return if moments == false then nil else Moments.headings(sorted, date, os.time())
+	end
+	if next(seen) == nil then return nil end
+	local out = {}
+	for _, w in sorted do out[w] = GROUPS[group_of(seen[Store.norm(w.path)])] end
+	return out
+end
+
+-- Every loaded item of `collection` ("home" workspaces, "mirrors", "prs", "wis") whose metadata contains every
+-- word of `s.filter`, then the headings and dates of its items when it has them. Pure: runs over the whole inventory,
+-- before and independent of presentation paging.
+function View.filtered(s, collection: string): ({ any }, { [any]: string }?, { [any]: number }?)
+	local source, text, headings, date
+	if collection == "home" or collection == "workspaces" then
+		local seen = Store.presence_map(s)
+		source, date = View.sort_workspaces(s.workspaces, seen, s.workspace_sort)
+		headings = View.workspace_headings(source, seen, date, s.workspace_sort, s.workspace_moments)
 		text = function(w) return workspace_text(s, w) end
 	elseif collection == "worksets" then
 		source = table.clone(s.worksets or {})
 		table.sort(source, by_name)
 		text = function(w) return string.lower(tostring(w.name) .. " " .. tostring(w.description or "")) end
 	elseif collection == "mirrors" then
-		source = table.clone(s.mirrors)
-		table.sort(source, by_name)
+		source, headings = table.clone(s.mirrors), mirror_headings(s.mirrors)
+		table.sort(source, function(a, b)
+			local x, y = headings[a], headings[b]
+			if x ~= y then
+				if x == "Other mirrors" or y == "Other mirrors" then return y == "Other mirrors" end
+				if lower(x) ~= lower(y) then return lower(x) < lower(y) end
+				return x < y
+			end
+			return by_name(a, b)
+		end)
 		text = mirror_text
 	elseif collection == "prs" then
 		source, text = table.clone(s.prs or {}), pr_text
@@ -490,7 +670,7 @@ function View.filtered(s, collection: string): { any }
 		table.insert(words, word)
 	end
 	if #words == 0 then
-		return source
+		return source, headings, date
 	end
 	local out = {}
 	for _, item in source do
@@ -504,35 +684,30 @@ function View.filtered(s, collection: string): { any }
 		end
 		if all then table.insert(out, item) end
 	end
-	return out
+	return out, headings, date
 end
 
 -- The page on screen: `rows` (at most PAGE of the filtered items), its number clamped into range, the page count,
 -- the matches (`total`) and the whole collection (`of`).
 function View.page(s, collection: string)
 	local key = if collection == "workspaces" then "home" else collection
-	local all = View.filtered(s, key)
+	local all, headings, date = View.filtered(s, key)
 	local pages = math.max(1, math.ceil(#all / PAGE))
 	local want = math.floor(tonumber((s.pages or {})[key]) or 1)
 	local n = math.clamp(want, 1, pages)
 	local first, last = (n - 1) * PAGE + 1, math.min(#all, n * PAGE)
 	local of = if key == "home" then #s.workspaces elseif key == "mirrors" then #s.mirrors else #(s[key] or {})
-	local groups
-	if key == "home" and s.workspace_sort == "activity" then
-		groups = {}
-		for _, w in all do
-			local group = group_of(Store.presence_for(s, w))
-			groups[group] = (groups[group] or 0) + 1
-		end
-	end
-	return { rows = table.move(all, first, last, 1, {}), groups = groups, page = n, pages = pages, total = #all, of = of, first = first, last = last }
+	return {
+		rows = table.move(all, first, last, 1, {}), headings = headings, date = date or {},
+		page = n, pages = pages, total = #all, of = of, first = first, last = last,
+	}
 end
 
--- Names of the workspace rows on screen, top to bottom (what the arrow keys walk).
+-- Ids of the workspace rows on screen, top to bottom (what the arrow keys walk).
 function View.order(s): { string }
 	local out = {}
 	for _, w in View.page(s, "home").rows do
-		table.insert(out, w.name)
+		table.insert(out, View.id(w))
 	end
 	return out
 end
@@ -540,22 +715,32 @@ end
 local function pager(collection: string, p)
 	if p.pages <= 1 then return nil end
 	return with(ui.row({
-		button("‹ Prev", act("page", collection .. ":" .. tostring(p.page - 1)), {
+		button("Previous", act("page", collection .. ":" .. tostring(p.page - 1)), {
 			variant = "quiet",
 			disabled = if p.page <= 1 then "This is the first page" else nil,
 		}),
-		with(ui.text(ui.span(string.format("%d–%d of %d · page %d/%d", p.first, p.last, p.total, p.page, p.pages), "muted")), { role = role("pager-count") }),
-		button("Next ›", act("page", collection .. ":" .. tostring(p.page + 1)), {
+		with(ui.text(ui.span(string.format("%d–%d of %d", p.first, p.last, p.total), "muted")), {
+			role = role("pager-count"), title = string.format("Page %d of %d", p.page, p.pages),
+		}),
+		button("Next", act("page", collection .. ":" .. tostring(p.page + 1)), {
 			variant = "quiet",
 			disabled = if p.page >= p.pages then "This is the last page" else nil,
 		}),
 	}), { role = role("pager"), key = "pager-" .. collection })
 end
 
--- Collection title with its truthful count: matches of everything loaded while a filter is typed.
-local function collection_head(title: string, p, tail)
-	local count = if p.total ~= p.of then string.format("%d of %d", p.total, p.of) else tostring(p.of)
-	return section(title, nil, tail, count)
+-- "12 workspaces", or "3 of 12 workspaces" while a filter is typed.
+local function counted(p, one: string, many: string): string
+	return if p.total ~= p.of then string.format("%d of %s", p.total, plural(p.of, one, many)) else plural(p.of, one, many)
+end
+
+-- Nothing to list: what this place is for, and the way out of it.
+local function empty(icon: string, title: string, text: string, action)
+	local kids = {
+		ui.node("icon", { name = icon }), with(ui.text(ui.span(title, "strong")), { class = "empty-title" }), hint(text),
+	}
+	if action then table.insert(kids, action) end
+	return with(ui.col(kids), { class = "empty", role = role("empty"), key = "empty" })
 end
 
 local function tab_count(n: number): string
@@ -590,121 +775,171 @@ local function workspace_status(s, w)
 	return label, tone
 end
 
-local function workspace_row(s, w)
-	local label, tone = workspace_status(s, w)
+-- What a repository needs, in words, its tone, and whether someone has to act on it.
+local function mount_state(m): (string, string, boolean)
+	local o = m.observed or {}
+	local function n(value) return tonumber(value) or 0 end
+	local state = tostring(m.state or "?")
+	if state == "clean" then return "Clean", "muted", false end
+	if state == "missing" then return "Missing", "error", true end
+	if state == "diverged" then return "Diverged", "error", true end
+	if state == "wrong_revision" then return "Wrong revision", "warning", true end
+	if state == "dirty" then
+		local changed = n(o.modifiedFiles) + n(o.untrackedFiles)
+		return if changed > 0 then changed .. " changed" else "Changed", "warning", true
+	end
+	if state == "behind" then return if n(o.behindCount) > 0 then n(o.behindCount) .. " behind" else "Behind", "accent", true end
+	if state == "ahead" then return if n(o.aheadCount) > 0 then n(o.aheadCount) .. " to push" else "To push", "accent", true end
+	return state, "muted", false
+end
+
+-- "3 repos", then the one repository that needs something, or how many do.
+local function repos_text(s, w): string
 	local mounts = tonumber(w.mountCount) or 0
-	local active = s.active_ws == w.name
-	local cursor = s.cursor == w.name
-	local mark = if cursor and active then "ws-cursor-active" elseif cursor then "ws-cursor" elseif active then "ws-active" else "ws"
-	local entry = Store.presence_for(s, w)
-	local agent = entry and entry.agent
-	if agent then
-		local color = if agent.state == "working" then "accent" elseif agent.state == "done" then "success"
-			elseif agent.state == "failed" then "error" else "warning"
-		local right = {}
-		if agent.at then
-			table.insert(right, with(ui.text(ui.span(View.agent_age(agent.at) .. " ago", "muted")), { role = role("ws-age") }))
-		end
-		table.insert(right, with(button("Go to", act("presence", w.name), {
-			variant = "quiet", icon = "open", key = "presence:" .. w.name, title = presence_text(s, w),
-		}), { role = role("ws-presence") }))
-		return with(ui.row({
-			with(ui.text(ui.span("●", color)), { role = role("ws-dot") }),
-			with(ui.col({
-				with(ui.text(ui.span(tostring(w.name), "strong")), { role = role("ws-name") }),
-				with(ui.text(ui.span(View.agent_label(agent), color)), { role = role("ws-sub") }),
-			}), { role = role("ws-info") }),
-			with(ui.col(right), { role = role("ws-target") }),
-		}), {
-			key = "ws:" .. w.name, role = role(mark), actions = { click = act("ws", w.name) },
-			title = w.name .. "\n" .. w.path .. "\n" .. presence_text(s, w) .. "\nClick to inspect",
+	if mounts == 0 then return "No repositories" end
+	local text = plural(mounts, "repo", "repos")
+	local st = s.status[w.name]
+	local needs = {}
+	for _, m in st and type(st.data) == "table" and st.data.mounts or {} do
+		local what, _, needed = mount_state(m)
+		if needed then table.insert(needs, tostring(m.path) .. " " .. lower(what)) end
+	end
+	if #needs == 0 then return text end
+	return text .. ", " .. (if #needs == 1 then needs[1] else tostring(#needs) .. " need attention")
+end
+
+local function agent_tone(a): string
+	return if a.state == "working" then "accent" elseif a.state == "done" then "success" elseif a.state == "failed" then "error" else "warning"
+end
+
+local function dot(tone: string?)
+	return with(ui.text(ui.span("")), { class = "dot " .. (if tone then "tone-" .. tone else "off") })
+end
+
+-- Every agent the window sees in `w`, most urgent first. A click goes to that agent, not just to the workspace.
+local function agent_rows(w, entry)
+	local agents = table.clone((entry and entry.agents) or {})
+	if #agents == 0 then return nil end
+	table.sort(agents, Store.agent_before)
+	local kids = {}
+	for _, a in agents do
+		local row = {
+			dot(agent_tone(a)),
+			with(ui.text({ ui.span(tostring(a.name or "Agent")), ui.span("  " .. (statuses[a.state] or ""), agent_tone(a)) }), { class = "cut" }),
+		}
+		if a.at then table.insert(row, with(ui.text(ui.span(View.agent_age(a.at), "muted")), { class = "side" })) end
+		table.insert(kids, with(ui.row(row), {
+			class = "agent", key = "agent:" .. View.id(w) .. ":" .. tostring(a.pane), title = "Go to this agent",
+			actions = { click = act("agent", tostring(a.pane) .. "|" .. View.id(w)) },
+		}))
+	end
+	return with(ui.col(kids), { class = "agents", role = role("agents"), key = "agents:" .. View.id(w) })
+end
+
+local function go_button(s, w, entry, text: string?)
+	return if entry
+		then button(text or "", act("presence", View.id(w)), {
+			icon = "open", variant = "quiet", key = "presence:" .. View.id(w), title = "Go to\n" .. presence_text(s, w),
 		})
-	end
-	local sub = {}
-	if active then table.insert(sub, "Current") end
-	if entry then table.insert(sub, tab_count(entry.count)) end
-	if mounts > 0 then table.insert(sub, tostring(mounts) .. (if mounts == 1 then " repo" else " repos")) end
-	if w.description and w.description ~= "" then
-		table.insert(sub, bounded((string.gsub(tostring(w.description), "%s+", " ")), MAX_DESC))
-	elseif mounts == 0 then
-		table.insert(sub, label)
-	end
-	local top = { with(ui.text(ui.span(tostring(w.name), "strong")), { role = role("ws-name") }) }
-	if mounts > 0 and label ~= "Not checked" then table.insert(top, ui.badge(label, tone)) end
-	local action = if entry then "presence" else "open"
-	return with(ui.row({
-		with(ui.col({
-			with(ui.row(top), { role = role("ws-top") }),
-			with(ui.text(ui.span(table.concat(sub, " · "), "muted")), { role = role("ws-sub") }),
-		}), { role = role("ws-info") }),
-		with(button(if entry then "Go to" else "Open", act(action, w.name), {
-			icon = if entry then "layers" else "open",
-			variant = "quiet", title = if entry then presence_text(s, w) else "Choose a session for " .. w.name,
-			key = action .. ":" .. w.name,
-		}), { role = role(if entry then "ws-presence" else "ws-open") }),
-	}), {
-		key = "ws:" .. w.name,
-		role = role(mark),
-		title = tostring(w.name)
-			.. "\n"
-			.. tostring(w.path)
-			.. "\n"
-			.. (if mounts > 0 then "Git status: " .. label .. "\n" else "No repositories\n")
-			.. presence_text(s, w)
-			.. (if active then "\nThe focused pane is in this workspace" else "")
-			.. "\nClick to inspect",
-		actions = { click = act("ws", w.name) },
+		else button(text or "", act("open", View.id(w)), {
+			icon = "open", variant = "quiet", key = "open:" .. View.id(w), title = "Open\nChoose a session for " .. w.name,
+		})
+end
+
+local function start_button(w, text: string?)
+	return button(text or "", act("start", View.id(w)), {
+		icon = "play", variant = "quiet", key = "start:" .. View.id(w), title = "Start OMP\nFocus this workspace's agent, or open OMP in a new tab",
 	})
 end
 
--- A mirror: status and drift on the row, Browse (its real checked-out tree) apart from Git and sync.
+-- Detailed: name, repositories, every agent. Compact: one line, and the chevron opens the rest in place. In the panel a
+-- click opens the workspace's page; in the popup (`s.popup`) it goes to the workspace, and a name two roots share says its root.
+function View.workspace_row(s, w, date: number?)
+	local name, id = tostring(w.name), View.id(w)
+	local active, cursor = s.active_ws == id, s.cursor == id
+	local entry = Store.presence_for(s, w)
+	local agent = entry and entry.agent
+	local compact = s.list_style == "compact"
+	local open = compact and s.peek == id
+	local tip = name .. "\n" .. tostring(w.path) .. "\n"
+		.. (if s.popup then "" elseif (tonumber(w.mountCount) or 0) > 0 then "Git status: " .. (workspace_status(s, w)) .. "\n" else "No repositories\n")
+		.. presence_text(s, w)
+		.. (if active then "\nThe focused pane is in this workspace" else "")
+		.. (if not s.popup then "\nClick to inspect" elseif entry then "" else "\nClick to open")
+	local about = repos_text(s, w)
+	if w.description and w.description ~= "" then
+		about ..= "  ·  " .. bounded((string.gsub(tostring(w.description), "%s+", " ")), MAX_DESC)
+	end
+	local title = { ui.span(name, "strong") }
+	if s.twins and s.twins[lower(name)] then table.insert(title, ui.span("  " .. tostring(w.root_label), "muted")) end
+	local state
+	if compact and agent then
+		state = ui.span((View.agent_status(agent) or "") .. (if agent.at then " " .. View.agent_age(agent.at) else ""), agent_tone(agent))
+	elseif entry and not agent then
+		state = ui.span(tab_count(entry.count), "muted")
+	elseif date and not agent then
+		state = ui.span(View.agent_age(date), "muted")
+	end
+	local lines = {}
+	if not compact or open then
+		table.insert(lines, sub(ui.span(about, "muted")))
+		local agents = agent_rows(w, entry)
+		if agents then table.insert(lines, agents) end
+	end
+	if open then
+		local st = s.status[w.name]
+		for _, m in st and type(st.data) == "table" and st.data.mounts or {} do
+			local what, tone = mount_state(m)
+			local branch = ((m.observed or {}).currentRevision or {}).branch
+			table.insert(lines, with(ui.row({
+				with(ui.text({ ui.span(tostring(m.path)), ui.span(tostring(branch or ""), "mono muted") }), { class = "cut" }),
+				with(ui.text(ui.span(what, tone)), { class = "side" }),
+			}), { class = "peek-repo", key = "peek-repo:" .. id .. ":" .. tostring(m.path) }))
+		end
+		if st and st.loading and not st.data then table.insert(lines, ui.progress(nil, "Reading mount status…")) end
+		table.insert(lines, with(ui.row({ go_button(s, w, entry, if entry then "Go to" else "Open"), start_button(w, "Start OMP") }), { class = "peek" }))
+	end
+	return item({
+		key = "ws:" .. id, title = title, state = state, lines = lines, tip = tip,
+		open = act(if not s.popup then "ws" elseif entry then "presence" else "open", id),
+		role = if cursor and active then "ws-cursor-active" elseif cursor then "ws-cursor" elseif active then "ws-active" else "ws",
+		lead = if compact then dot(if agent then agent_tone(agent) elseif entry then "muted" else nil) else nil,
+		tools = if compact then nil else { start_button(w), go_button(s, w, entry) },
+		stay = if compact then { button("", act("ws.peek", id), {
+			icon = if open then "chev-up" else "chev", variant = "quiet", key = "peek:" .. id,
+			title = if open then "Close" elseif s.popup then "Show agents" else "Show agents and repositories",
+		}) } else nil,
+	})
+end
+
+-- A mirror: a click browses its real checked-out tree; Git and sync act on this mirror alone.
 local function mirror_row(m)
-	local name = tostring(m.name)
-	local browse = button("Browse", act("mirror.browse", name), { icon = "folder", variant = "quiet", title = "Browse the checked-out files in " .. tostring(m.path) })
+	local name, path = tostring(m.name), tostring(m.path)
 	if m.linked == false then
-		return with(ui.col({
-			with(ui.row({
-				with(ui.text(ui.span(name, "strong")), { role = role("mirror-main") }),
-				ui.badge("unlinked", "error"),
-			}), { role = role("mirror-top") }),
-			with(ui.row({
-				with(ui.text(ui.span("repository data missing; dev cannot sync it", "muted")), { role = role("mirror-main") }),
-				with(ui.row({ browse }), { role = role("tools") }),
-			}), { role = role("mirror-sub") }),
-		}), {
-			key = "mirror:" .. name,
-			role = role("mirror"),
-			title = tostring(m.path)
-				.. "\nIts repository under .dev/repos is gone. Files are untouched: copy what you need, move the folder aside, then dev mirror add <repository>.",
+		return item({
+			key = "mirror:" .. name, role = "mirror", title = ui.span(name, "strong"), state = ui.span("Unlinked", "error"),
+			lines = { sub(ui.span("Repository data missing, dev cannot sync it", "muted")) }, open = act("mirror.browse", name),
+			tip = path .. "\nIts repository under .dev/repos is gone. Files are untouched: copy what you need, move the folder aside, then dev mirror add <repository>."
+				.. "\nClick to browse the files",
 		})
 	end
-	local tone = if m.isClean then "success" else "warning"
-	local status = if m.isClean then "clean" else "edited"
 	local ahead, behind = tonumber(m.ahead) or 0, tonumber(m.behind) or 0
 	local drift = {}
-	if ahead > 0 then
-		table.insert(drift, "↑" .. ahead)
-	end
-	if behind > 0 then
-		table.insert(drift, "↓" .. behind)
-	end
-	return with(ui.col({
-		with(ui.row({
-			with(ui.text(ui.span(name, "strong")), { role = role("mirror-main") }),
-			ui.badge(status, tone),
-		}), { role = role("mirror-top") }),
-		with(ui.row({
-			with(ui.text({
-				ui.span(tostring(m.branch or "?"), "mono muted"),
-				ui.span(if #drift > 0 then "  " .. table.concat(drift, " ") else "", "muted"),
-			}), { role = role("mirror-main") }),
-			with(ui.row({
-				browse,
-				button("", act("git", tostring(m.path)), { icon = "git-branch", variant = "quiet", title = "Open Git for this mirror" }),
-				button("", act("mirror.sync", name), { icon = "refresh", variant = "quiet", title = "Sync this mirror (keeps local edits)" }),
-			}), { role = role("tools") }),
-		}), { role = role("mirror-sub") }),
-	}), { key = "mirror:" .. name, role = role("mirror"), title = tostring(m.path) })
+	if not m.isClean then table.insert(drift, "edited") end
+	if ahead > 0 then table.insert(drift, ahead .. " ahead") end
+	if behind > 0 then table.insert(drift, behind .. " behind") end
+	local state = if #drift > 0 then table.concat(drift, ", ") else "Clean"
+	state = string.upper(string.sub(state, 1, 1)) .. string.sub(state, 2)
+	return item({
+		key = "mirror:" .. name, role = "mirror", title = ui.span(name, "strong"),
+		state = ui.span(state, if #drift > 0 then "warning" else "muted"),
+		lines = { sub(ui.span(tostring(m.branch or "?"), "mono muted")) }, open = act("mirror.browse", name),
+		tip = path .. "\nBranch " .. tostring(m.branch or "?") .. ", " .. lower(state) .. "\nClick to browse the files",
+		tools = {
+			button("", act("git", path), { icon = "git-branch", variant = "quiet", title = "Open Git for this mirror" }),
+			button("", act("mirror.sync", name), { icon = "refresh", variant = "quiet", title = "Sync this mirror (keeps local edits)" }),
+		},
+	})
 end
 
 local function problem(s)
@@ -720,33 +955,54 @@ end
 
 local function worksets(s)
 	local p = View.page(s, "worksets")
-	local kids = { collection_head("Worksets", p, button("", "worksets.refresh", { icon = "refresh", variant = "quiet", title = "Reload worksets", busy = s.busy.worksets ~= nil })) }
-	table.insert(kids, hint("Saved workspace recipes. Editing a recipe does not change existing workspaces."))
+	local kids = {}
 	if s.worksets_error then
 		table.insert(kids, error_card("Could not read worksets", s.worksets_error, "worksets-error"))
 		if s.worksets then table.insert(kids, hint("Showing the last successful list, not current observations.")) end
 	end
-	if s.worksets == nil and s.busy.worksets then
-		table.insert(kids, ui.progress(nil, "Reading worksets…"))
+	if s.worksets == nil then
+		-- Not read yet, or the read failed: neither says the root has none.
+		if not s.worksets_error then table.insert(kids, ui.progress(nil, "Reading worksets…")) end
+		return kids
 	elseif p.of == 0 then
-		table.insert(kids, hint("No worksets saved in this root. New saves a recipe from repositories or labels; no provider is required."))
+		table.insert(kids, empty("grid", "No worksets yet", "A workset saves the repositories a kind of task needs, so the next workspace starts from it.",
+			button("New workset", "workset.new", { icon = "plus" })))
+		return kids
 	elseif p.total == 0 then
-		table.insert(kids, hint("No matching worksets. Clear the search to see every recipe."))
+		table.insert(kids, empty("search", "No matching worksets", "Clear the search to see all " .. tostring(p.of) .. "."))
+		return kids
 	end
-	for _, w in p.rows do
+	table.insert(kids, section(counted(p, "workset", "worksets")))
+	table.insert(kids, list("workset-list", p.rows, nil, function(w)
 		local name = tostring(w.name)
-		table.insert(kids, with(ui.col({
-			with(ui.row({
-				button(bounded(name, MAX_NAME), act("workset.edit", name), { variant = "quiet", title = "Edit " .. name, size = "md" }),
-				ui.badge(tostring(w.memberCount or 0) .. " members", "muted"),
-				button("Create workspace", act("workset.create", name), { variant = "quiet", title = "Start from " .. name }),
-			}), { role = role("workset-top") }),
-			hint(bounded(tostring(w.description or ""), MAX_DESC)),
-		}), { key = "workset:" .. name, role = role("workset") }))
-	end
+		local about = if w.description and w.description ~= "" then bounded((string.gsub(tostring(w.description), "%s+", " ")), MAX_DESC) else nil
+		return item({
+			key = "workset:" .. name, role = "workset", title = ui.span(name, "strong"),
+			state = ui.span(plural(tonumber(w.memberCount) or 0, "repo or label", "repos or labels"), "muted"),
+			lines = if about then { sub(ui.span(about, "muted")) } else nil,
+			open = act("workset.edit", name), tip = name .. (if about then "\n" .. tostring(w.description) else "") .. "\nClick to edit",
+			tools = { button("Create workspace", act("workset.create", name), { icon = "plus", variant = "quiet", title = "Start a workspace from " .. name }) },
+		})
+	end))
 	local controls = pager("worksets", p)
 	if controls then table.insert(kids, controls) end
 	return kids
+end
+
+function View.sort_menu(s)
+	local sort = s.workspace_sort
+	local options = {}
+	for _, key in Store.workspace_sort_order do
+		table.insert(options, button(Store.workspace_sorts[key], act("ws.sort", key), { variant = "quiet", tick = key == sort, key = "sort-" .. key }))
+	end
+	table.insert(options, ui.node("sep", {}))
+	local dated = sort == "recent" or sort == "created"
+	table.insert(options, button("Group by moment", "ws.moments", {
+		variant = "quiet", tick = s.workspace_moments ~= false, key = "sort-moments",
+		title = "Split the list where nothing happened for a while",
+		disabled = if dated then nil else "Applies to Recent activity and Date created",
+	}))
+	return ui.node("menu", { key = "ws-sort", role = role("ws-sort"), text = Store.workspace_sorts[sort], title = "Order of the list" }, options)
 end
 
 local function home(s)
@@ -756,40 +1012,19 @@ local function home(s)
 		if #s.workspaces == 0 then return kids end
 	end
 	if s.workspaces_stale then table.insert(kids, hint("Showing the last successful workspace list. It is stale until a refresh succeeds.")) end
+	if #s.workspaces == 0 then
+		table.insert(kids, if s.loading then ui.progress(nil, "Reading workspaces…")
+			else empty("layers", "No workspaces yet", "A workspace holds the repositories of one task, each on its own branch.",
+				button("New workspace", "create", { icon = "plus", variant = "primary" })))
+		return kids
+	end
 	local p = View.page(s, "home")
-	local sort = s.workspace_sort or "activity"
-	table.insert(kids, collection_head("Workspaces", p, button(Store.workspace_sorts[sort] .. (if s.sort_open then " ▴" else " ▾"), "ws.sort", {
-		variant = "quiet", title = "Group by agent activity or sort all workspaces", role = role("ws-sort"),
-	})))
-	if s.sort_open then
-		local options = {}
-		for _, key in { "activity", "name", "created" } do
-			table.insert(options, button(Store.workspace_sorts[key], act("ws.sort", key), { variant = "quiet", on = key == sort }))
-		end
-		table.insert(kids, with(ui.row(options), { role = role("workspace-options"), key = "workspace-sort" }))
+	table.insert(kids, section(counted(p, "workspace", "workspaces"), nil, View.sort_menu(s)))
+	if p.total == 0 then
+		table.insert(kids, empty("search", "No matching workspaces", "The filter looks at names, descriptions, branches and repositories."))
+		return kids
 	end
-	if s.loading and #s.workspaces == 0 then
-		table.insert(kids, ui.progress(nil, "Reading workspaces…"))
-	elseif p.total == 0 then
-		table.insert(kids, hint(if #s.workspaces == 0 then "No workspaces yet. Choose New to create one." else "No workspace matches the filter."))
-	end
-	if #p.rows > 0 then
-		local rows = {}
-		local labels = { attention = "Needs attention", working = "Working", open = "Open in Tern", other = "Other workspaces" }
-		local last_group = nil
-		for _, w in p.rows do
-			local group = p.groups and group_of(Store.presence_for(s, w))
-			if group and group ~= last_group then
-				last_group = group
-				local title = labels[group] .. (if group == "other" then "" else " · " .. tostring(p.groups[group]))
-				table.insert(rows, with(ui.text(ui.span(title, if group == "attention" then "warning" else "muted")), {
-					role = role("ws-group"), key = "ws-group:" .. group,
-				}))
-			end
-			table.insert(rows, workspace_row(s, w))
-		end
-		table.insert(kids, with(ui.col(rows), { key = "ws-list", role = role("list") }))
-	end
+	table.insert(kids, list("ws-list", p.rows, p.headings, function(w) return View.workspace_row(s, w, p.date[w]) end))
 	local pg = pager("home", p)
 	if pg then table.insert(kids, pg) end
 	return kids
@@ -814,9 +1049,6 @@ local REASON_TEXT = {
 	not_tracking_branch = "not tracking a branch",
 }
 
-local function plural(n: number, one: string, many: string): string
-	return string.format("%d %s", n, if n == 1 then one else many)
-end
 
 -- A folder dev does not track: what it is and whether it holds work that exists nowhere else (`risk`).
 local function folder_detail(f): (string, boolean)
@@ -908,15 +1140,6 @@ local function plan_card(s)
 	}), { key = "plan" })
 end
 
-local STATE_TONE = {
-	clean = "success",
-	dirty = "warning",
-	missing = "error",
-	wrong_revision = "warning",
-	ahead = "info",
-	behind = "info",
-	diverged = "error",
-}
 
 local function revision_text(desired): (string, string)
 	local r = (desired or {}).revision or {}
@@ -931,54 +1154,47 @@ local function revision_text(desired): (string, string)
 	return mode, ""
 end
 
-local function mount_card(ws: string, m, stale: boolean?)
+-- A repository of the workspace: where it is and what it needs. Everything that changes it sits in its own menu.
+local function mount_row(ws: string, m, stale: boolean?)
 	local o = m.observed or {}
 	local mode, target = revision_text(m.desired)
 	local cur = o.currentRevision or {}
-	local where = tostring(cur.branch or "") .. (if cur.commitSha then " @ " .. short_sha(cur.commitSha) else "")
+	local path = tostring(m.path)
+	local where = tostring(cur.branch or "") .. (if cur.commitSha then (if cur.branch then " @ " else "") .. short_sha(cur.commitSha) else "")
 	local facts = {}
-	if (tonumber(o.aheadCount) or 0) > 0 then
-		table.insert(facts, "↑" .. o.aheadCount)
+	for _, f in { { o.aheadCount, "to push" }, { o.behindCount, "behind" }, { o.modifiedFiles, "modified" }, { o.untrackedFiles, "untracked" } } do
+		if (tonumber(f[1]) or 0) > 0 then table.insert(facts, tostring(f[1]) .. " " .. f[2]) end
 	end
-	if (tonumber(o.behindCount) or 0) > 0 then
-		table.insert(facts, "↓" .. o.behindCount)
-	end
-	if (tonumber(o.modifiedFiles) or 0) > 0 then
-		table.insert(facts, o.modifiedFiles .. " modified")
-	end
-	if (tonumber(o.untrackedFiles) or 0) > 0 then
-		table.insert(facts, o.untrackedFiles .. " untracked")
-	end
-	local state = tostring(m.state or "?")
-	local body = {
-		ui.row({
-			ui.badge((if stale then "last read: " else "") .. state, if stale then "muted" else STATE_TONE[state] or "muted"),
-			ui.text({ ui.span(where, "mono"), ui.span(if #facts > 0 then "  " .. table.concat(facts, " · ") else "", "muted") }),
-		}),
-	}
-	for _, msg in (m.messages or {}) do
-		table.insert(body, hint(tostring(msg)))
-	end
-	local pair = ws .. "|" .. tostring(m.path)
-	local tools = {}
+	local what, tone = mount_state(m)
+	local wants = if mode == "track" then (if target == cur.branch then nil else "follows " .. target)
+		else "locked" .. (if target ~= "" then " to " .. target else "")
+	local lines = { sub(ui.span(if where ~= "" then where else target, "mono muted"), wants) }
+	for _, msg in m.messages or {} do table.insert(lines, hint(tostring(msg))) end
+	local pair = ws .. "|" .. path
 	local blocked = if stale then "Refresh the workspace status before changing this mount" else nil
-	if o.exists and o.path then
-		table.insert(tools, button("Git", act("git", o.path), { icon = "git-branch" }))
-		table.insert(tools, button("", act("copy", o.path), { icon = "copy", variant = "quiet", title = "Copy path" }))
+	local menu = {}
+	local here = o.exists and o.path
+	if here then
+		table.insert(menu, button("Open Git", act("git", o.path), { icon = "git-branch", variant = "quiet" }))
+		table.insert(menu, button("Copy path", act("copy", o.path), { icon = "copy", variant = "quiet" }))
+		table.insert(menu, ui.node("sep", {}))
 	end
 	if mode == "track" then
-		table.insert(tools, button("Lock", act("lock", pair), { title = "Freeze this mount at its current commit", disabled = blocked }))
+		table.insert(menu, button("Lock", act("lock", pair), { icon = "lock", variant = "quiet", title = "Freeze this mount at its current commit", disabled = blocked }))
 	else
-		table.insert(tools, button("Unlock", act("unlock", pair), { title = "Track a branch again", disabled = blocked }))
+		table.insert(menu, button("Unlock", act("unlock", pair), { icon = "key", variant = "quiet", title = "Track a branch again", disabled = blocked }))
 	end
-	table.insert(tools, button("Track…", act("track", pair), { title = "dev ws track: check out and follow another branch", disabled = blocked }))
-	table.insert(tools, button("Tag…", act("tag", pair), { title = "dev ws tag: pin this mount to a tag", disabled = blocked }))
-	table.insert(tools, button("", act("remove", pair), { icon = "trash", variant = "quiet", title = "Remove mount…", disabled = blocked }))
-	table.insert(body, ui.row(tools))
-	return with(card({ ui.span(tostring(m.path), "strong") }, body, {
-		icon = "folder",
-		meta = { ui.span(mode .. (if target ~= "" then " " .. target else ""), "muted") },
-	}), { key = "mount:" .. tostring(m.path), role = role("mount") })
+	table.insert(menu, button("Track a branch…", act("track", pair), { icon = "git-branch", variant = "quiet", title = "dev ws track: check out and follow another branch", disabled = blocked }))
+	table.insert(menu, button("Pin to a tag…", act("tag", pair), { icon = "tag", variant = "quiet", title = "dev ws tag: pin this mount to a tag", disabled = blocked }))
+	table.insert(menu, ui.node("sep", {}))
+	table.insert(menu, button("Remove…", act("remove", pair), { icon = "trash", variant = "danger", title = "Remove mount…", disabled = blocked }))
+	return item({
+		key = "mount:" .. path, role = "mount", title = ui.span(path, "strong"),
+		state = ui.span((if stale then "Was " .. lower(what) else what), if stale then "muted" else tone), lines = lines,
+		tip = path .. "\n" .. where .. (if #facts > 0 then "\n" .. table.concat(facts, ", ") else "")
+			.. "\n" .. mode .. (if target ~= "" then " " .. target else ""),
+		stay = { ui.node("menu", { key = "mount-menu:" .. path, icon = "more", title = "Repository actions" }, menu) },
+	})
 end
 
 local function reason(e): string
@@ -1021,9 +1237,9 @@ local function file_tree(files)
 		local function dir_pager(where: string)
 			if pages <= 1 then return end
 			table.insert(out, with(ui.row({
-				button("‹ Prev", act("files.page", dir .. ":" .. tostring(page - 1)), { variant = "quiet", busy = d.loading, disabled = if page <= 1 then "This is the first page" else nil }),
+				button("Previous", act("files.page", dir .. ":" .. tostring(page - 1)), { variant = "quiet", busy = d.loading, disabled = if page <= 1 then "This is the first page" else nil }),
 				with(ui.text(ui.span(string.format("%d–%d of %d", offset + 1, offset + #entries, total), "muted")), { role = role("pager-count") }),
-				button("Next ›", act("files.page", dir .. ":" .. tostring(page + 1)), { variant = "quiet", busy = d.loading, disabled = if page >= pages then "This is the last page" else nil }),
+				button("Next", act("files.page", dir .. ":" .. tostring(page + 1)), { variant = "quiet", busy = d.loading, disabled = if page >= pages then "This is the last page" else nil }),
 			}), { key = "pager:" .. where .. ":" .. dir, role = role("pager") }))
 		end
 		dir_pager("top")
@@ -1038,7 +1254,7 @@ local function file_tree(files)
 			if e.directory then
 				local opened = openset[path] == true
 				table.insert(out, with(ui.row({
-					with(ui.text(ui.span(if opened then "▾" else "▸", "muted")), { role = role("chev") }),
+					ui.node("icon", { name = if opened then "chev" else "chev-r", small = true }),
 					with(ui.text({ ui.span(tostring(e.name), "mono strong"), ui.span(mark, "muted") }), { role = role("file-name") }),
 				}), {
 					key = "dir:" .. path,
@@ -1057,7 +1273,7 @@ local function file_tree(files)
 				}
 				if not e.broken then props.actions = { click = act("files.open", path) } end
 				table.insert(out, with(ui.row({
-					with(ui.text(ui.span("", "muted")), { role = role("chev") }),
+					ui.node("icon", { name = "file", small = true }),
 					with(ui.text({ ui.span(tostring(e.name), if e.broken then "mono muted" else "mono"), ui.span(if e.broken then " (broken link)" else mark, "muted") }), { role = role("file-name") }),
 				}), props))
 			end
@@ -1071,17 +1287,18 @@ end
 -- Repository commit timestamps are useful context; workspace creation and ws.md metadata are not an activity feed.
 local function activity_section(files)
 	local rows = {}
-	for i, item in (files and files.activity) or {} do
-		if item.kind == "commit" then
-			local path = tostring(item.path)
+	for i, commit in (files and files.activity) or {} do
+		if commit.kind == "commit" then
+			local path = tostring(commit.path)
+			local when = if type(commit.modifiedAt) == "number" then View.agent_age(commit.modifiedAt) else nil
 			table.insert(rows, with(ui.row({
-				ui.text(ui.span(tostring(item.name))),
-				ui.text(ui.span(stamp(item.modifiedAt) or "time unknown", "muted")),
-			}), { key = "commit:" .. i .. ":" .. path, role = role("plan-row"), title = path }))
+				with(ui.text(ui.span(tostring(commit.name))), { class = "cut" }),
+				with(ui.text(ui.span(when or "time unknown", "muted")), { class = "side" }),
+			}), { key = "commit:" .. i .. ":" .. path, role = role("plan-row"), title = path .. "\n" .. (stamp(commit.modifiedAt) or "time unknown") }))
 		end
 	end
 	if #rows == 0 then return nil end
-	return { section("Repository activity", nil, nil), with(ui.col(rows), { key = "repository-activity", role = role("list") }) }
+	return { section("Last commits"), with(ui.col(rows), { key = "repository-activity" }) }
 end
 
 -- ws.md's body as Markdown, without the YAML front matter (its description and mounts are shown elsewhere).
@@ -1099,6 +1316,15 @@ local function strip_frontmatter(text: string): string
 	return t
 end
 
+-- A folder by the end of its path, which is the part that tells it apart; the tooltip and the copy carry all of it.
+local function folder_row(path: string)
+	local tail = string.match(string.gsub(path, "\\", "/"), "([^/]+/[^/]+/[^/]+)/?$")
+	return with(ui.row({
+		with(ui.text(ui.span(if tail then "…/" .. tail else path, "mono")), { class = "cut" }),
+		button("", act("copy", path), { icon = "copy", variant = "quiet", title = "Copy path" }),
+	}), { role = role("folder-path"), title = path })
+end
+
 local WS_TABS = { { "overview", "Overview" }, { "repositories", "Repositories" }, { "files", "Files" } }
 
 local function workspace_tab(s, name: string): string
@@ -1109,7 +1335,19 @@ local function workspace_tab(s, name: string): string
 	return "overview"
 end
 
--- The persistent action bar and tab strip of the selected workspace; the render keeps them outside the scrolling body.
+local function workspace_menu(s)
+	local w = Store.workspace(s, s.selected)
+	if not w then return nil end
+	return ui.node("menu", { key = "ws-menu", icon = "more", title = "Workspace options and preferences" }, {
+		button("Edit ws.md", act("manifest", w.name), { variant = "quiet", icon = "pencil" }),
+		button("Edit description", act("describe", w.name), { variant = "quiet", icon = "note" }),
+		button("Copy path", act("copy", tostring(w.path)), { variant = "quiet", icon = "copy", title = "Copy workspace path" }),
+		ui.node("sep", {}),
+		button("Settings", "settings", { variant = "quiet", icon = "sliders" }),
+	})
+end
+
+-- The action bar and tab strip of the selected workspace; the render keeps them outside the scrolling body.
 local function workspace_chrome(s): { any }
 	local w = Store.workspace(s, s.selected)
 	if not w then return {} end
@@ -1117,60 +1355,55 @@ local function workspace_chrome(s): { any }
 	local active = workspace_tab(s, w.name)
 	local tabs = {}
 	for _, t in WS_TABS do
-		table.insert(tabs, button(t[2], act("ws.tab", t[1]), { variant = "quiet", on = active == t[1], key = "tab-" .. t[1] }))
+		table.insert(tabs, button(t[2], act("ws.tab", t[1]), {
+			variant = "tab", on = active == t[1], key = "tab-" .. t[1],
+			count = if t[1] == "repositories" and (tonumber(w.mountCount) or 0) > 0 then tonumber(w.mountCount) else nil,
+		}))
 	end
 	local actions = {}
 	if entry then
-		table.insert(actions, button("Go to", act("presence", w.name), { variant = "primary", icon = "layers", title = presence_text(s, w) }))
+		table.insert(actions, button("Go to", act("presence", w.name), { variant = "primary", icon = "open", title = presence_text(s, w), size = "md" }))
 	end
-	table.insert(actions, button("Open", act("open", w.name), {
-		variant = if entry then "quiet" else "primary", icon = "open", title = "Choose a Tern session or start a new one",
+	table.insert(actions, button(if entry then "Open again" else "Open", act("open", w.name), {
+		variant = if entry then "default" else "primary", icon = if entry then "plus" else "open", title = "Choose a Tern session or start a new one", size = "md",
 	}))
-	table.insert(actions, button("Start OMP", act("start", w.name), { icon = "play", title = "Focus this workspace's agent, or open OMP in a new tab" }))
-	table.insert(actions, button("More", "ws.more", { variant = "quiet", on = s.workspace_more, title = "Workspace options and preferences" }))
-	local chrome = { with(ui.row(actions), { role = role("workspace-actions"), key = "workspace-actions" }) }
-	if s.workspace_more then
-		table.insert(chrome, with(ui.row({
-			button("Edit ws.md", act("manifest", w.name), { variant = "quiet", icon = "pencil" }),
-			button("Description", act("describe", w.name), { variant = "quiet", title = "Edit workspace description" }),
-			button("Settings", "settings", { variant = "quiet", icon = "sliders" }),
-		}), { role = role("workspace-options"), key = "workspace-options" }))
-	end
-	table.insert(chrome, with(ui.row(tabs), { role = role("workspace-tabs"), key = "workspace-tabs" }))
-	return chrome
+	table.insert(actions, button("Start OMP", act("start", w.name), { icon = "play", title = "Focus this workspace's agent, or open OMP in a new tab", size = "md" }))
+	return {
+		with(ui.row(actions), { role = role("workspace-actions"), key = "workspace-actions" }),
+		with(ui.row(tabs), { role = role("workspace-tabs"), key = "workspace-tabs" }),
+	}
 end
 
 -- Full Markdown context is the last section of Overview, never mixed with repository or file navigation.
-local function notes_section(files)
-	local head = section("Workspace notes", nil, nil)
+local function notes_section(files, leaves)
 	local manifest = files and files.manifest
 	if manifest == nil then
-		return { head, ui.progress(nil, "Reading ws.md…") }
+		return { section("Notes"), ui.progress(nil, "Reading ws.md…") }
 	end
 	if manifest.error then
-		return { head, hint("ws.md could not be read: " .. reason(manifest.error)) }
+		return { section("Notes"), hint("ws.md could not be read: " .. reason(manifest.error)) }
 	end
+	local when = stamp(manifest.modifiedAt)
+	local out = { section("Notes", nil, if when then with(ui.text(ui.span("ws.md, " .. when, "muted")), { class = "side" }) else nil) }
 	local body = string.gsub(strip_frontmatter(tostring(manifest.text or "")), "^%s+", "")
 	body = string.gsub(body, "%s+$", "")
-	local out = { head }
 	if body == "" then
 		table.insert(out, hint("ws.md has no notes beyond its repository list."))
 	else
-		table.insert(out, with(ui.col({ ui.md(Redaction.text(body)) }), { key = "notes", role = role("notes") }))
+		-- Tern draws the document itself; panel.luau embeds the leaf named `notes`.
+		leaves.notes = { kind = "markdown", text = Redaction.text(body) }
+		table.insert(out, with(ui.node("md", { token = "notes" }), { key = "notes", role = role("notes") }))
 	end
-	local when = stamp(manifest.modifiedAt)
-	if when then table.insert(out, hint("ws.md modified " .. when)) end
 	return out
 end
 
-local function workspace(s)
+local function workspace(s, leaves)
 	local w = Store.workspace(s, s.selected)
 	if not w then
 		return { hint("This workspace is gone. Go back and reload.") }
 	end
 	local files = (s.files or {})[w.name]
-	local label, tone = workspace_status(s, w)
-	local empty = (tonumber(w.mountCount) or 0) == 0
+	local mounts = tonumber(w.mountCount) or 0
 	local tab = workspace_tab(s, w.name)
 	local st = s.status[w.name]
 	local stale = st ~= nil and (st.stale or st.loading or st.error ~= nil) or s.workspaces_stale
@@ -1191,23 +1424,26 @@ local function workspace(s)
 	end
 
 	if tab == "repositories" then
-		local can_remove = not empty and st and not stale and type(st.data) == "table" and #(st.data.mounts or {}) > 0
-		table.insert(kids, section("Repositories", tonumber(w.mountCount) or 0, if can_remove
-			then button("Remove all…", act("remove.all", w.name), { icon = "trash", variant = "quiet", title = "Remove every mount, one at a time; stops at the first refusal" })
-			else nil))
+		local none = if mounts == 0 then "ws.md lists no repositories" else nil
+		local can_remove = not none and st and not stale and type(st.data) == "table" and #(st.data.mounts or {}) > 0
+		local menu = {
+			button("Check remotes", act("check", w.name), { icon = "cloud", variant = "quiet", title = "Fetch the remotes and compare revisions", disabled = none }),
+		}
+		if can_remove then
+			table.insert(menu, ui.node("sep", {}))
+			table.insert(menu, button("Remove all…", act("remove.all", w.name), { icon = "trash", variant = "danger", title = "Remove every mount, one at a time; stops at the first refusal" }))
+		end
 		table.insert(kids, with(ui.row({
-			button("Add repo", act("add", w.name), { icon = "plus" }),
-			button("Update…", act("update", w.name), {
-				icon = "download", title = "Review the update plan before applying",
-				disabled = if empty then "ws.md lists no repositories to update" else nil,
-			}),
-			button("Check remotes", act("check", w.name), {
-				icon = "cloud", title = "Fetch the remotes and compare revisions",
-				disabled = if empty then "ws.md lists no repositories" else nil,
-			}),
-		}), { role = role("actions"), key = "repository-actions" }))
-		if empty then
-			table.insert(kids, hint("No repositories in ws.md yet. Add one to start working."))
+			with(ui.text(ui.span(if checked then "Checked at " .. os.date("%H:%M", checked) else "Not checked yet", "muted")), { class = "cut" }),
+			with(ui.row({
+				button("Add", act("add", w.name), { icon = "plus", variant = "quiet", title = "Add a repository" }),
+				button("Update…", act("update", w.name), { icon = "download", variant = "quiet", title = "Review the update plan before applying", disabled = none }),
+				ui.node("menu", { key = "repositories-menu", icon = "more", title = "More for all repositories" }, menu),
+			}), { role = role("tools") }),
+		}), { role = role("section"), key = "repository-actions" }))
+		if none then
+			table.insert(kids, empty("branch", "No repositories yet", "Add one to start working. dev checks it out on the branch you choose.",
+				button("Add repository", act("add", w.name), { icon = "plus", variant = "primary" })))
 		else
 			if st and st.error then table.insert(kids, error_card("Status unavailable", st.error, "status-error")) end
 			if st and st.data then
@@ -1215,57 +1451,71 @@ local function workspace(s)
 					table.insert(kids, hint("Showing stale mount observations" .. (if checked then " from " .. os.date("%H:%M:%S", checked) else "") .. ". Refresh status before changing mounts."))
 				end
 				if st.loading then table.insert(kids, ui.progress(nil, "Refreshing mount status…")) end
-				local cards = {}
-				for _, m in st.data.mounts or {} do table.insert(cards, mount_card(w.name, m, stale)) end
-				table.insert(kids, with(ui.col(cards), { key = "mounts", role = role("list") }))
+				table.insert(kids, list("mounts", st.data.mounts or {}, nil, function(m) return mount_row(w.name, m, stale) end))
 			elseif not st or st.loading then
 				table.insert(kids, ui.progress(nil, "Reading mount status…"))
 			end
 		end
 		local extra = s.folders[w.name] or {}
 		if #extra > 0 then
-			table.insert(kids, section("Other folders", #extra, nil))
-			local rows = {}
-			for _, f in extra do
+			table.insert(kids, section("Other folders", #extra))
+			table.insert(kids, list("folders", extra, nil, function(f)
 				local detail, risk = folder_detail(f)
 				-- A remote URL may carry credentials (https://user:token@host/...); show it without them.
 				local remote = f.repo and f.repo.remote and string.gsub(f.repo.remote, "^(%a[%w+.-]*://)[^/@]*@", "%1")
-				local title = f.path .. (if remote then "\nremote: " .. remote else "")
-				table.insert(rows, with(ui.row({
-					with(ui.col({
-						ui.text(ui.span(f.name, "strong")),
-						ui.text(ui.span(detail, if risk then "warning" else "muted")),
-					}), { role = role("mirror-main") }),
-					button("", act("copy", f.path), { icon = "copy", variant = "quiet", title = "Copy path" }),
-				}), { key = "folder:" .. f.name, role = role("folder"), title = title }))
-			end
-			table.insert(kids, with(ui.col(rows), { key = "folders", role = role("list") }))
+				return item({
+					key = "folder:" .. f.name, role = "folder", title = ui.span(f.name, "strong"),
+					lines = { with(ui.text(ui.span(detail, if risk then "warning" else "muted")), { class = "wrap" }) },
+					tip = f.path .. (if remote then "\nremote: " .. remote else ""),
+					tools = { button("", act("copy", f.path), { icon = "copy", variant = "quiet", title = "Copy path" }) },
+				})
+			end))
 			table.insert(kids, hint("dev does not track these: update, status and remove leave them alone."))
 		end
 		return kids
 	end
 
-	-- Overview: identity, status facts, repository activity, then the full rendered notes.
-	table.insert(kids, with(ui.row({
-		with(ui.text(ui.span(tostring(w.path), "mono muted")), { role = role("path") }),
-		button("", act("copy", tostring(w.path)), { icon = "copy", variant = "quiet", title = "Copy workspace path" }),
-	}), { role = role("desc"), key = "path" }))
+	-- Overview: what it is for, who works in it, its facts, its last commits, then the full rendered notes.
 	if w.description and w.description ~= "" then
-		table.insert(kids, hint(bounded(w.description, 400)))
+		table.insert(kids, with(ui.text(bounded(w.description, 400)), { role = role("lede") }))
 	end
-	local facts_rows = {
-		{ ui.span("Status", "muted"), ui.span(label, tone) },
-		{ ui.span("Repositories", "muted"), ui.span(tostring(tonumber(w.mountCount) or 0)) },
-	}
-	if checked then table.insert(facts_rows, { ui.span("Status read", "muted"), ui.span(os.date("%Y-%m-%d %H:%M", checked)) }) end
-	table.insert(kids, ui.kv(facts_rows))
+	local agents = agent_rows(w, Store.presence_for(s, w))
+	if agents then
+		table.insert(kids, section("Agents"))
+		table.insert(kids, with(agents, { class = "agents flat" }))
+	end
+	local observed = st and type(st.data) == "table" and st.data.mounts or {}
+	table.insert(kids, section("Repositories", nil, if checked then with(ui.text(ui.span("Checked at " .. os.date("%H:%M", checked), "muted")), { class = "side" }) else nil))
+	if st and st.error then
+		table.insert(kids, error_card("Status unavailable", st.error, "status-error"))
+	end
+	if #observed > 0 then
+		table.insert(kids, list("overview-mounts", observed, nil, function(m)
+			local what, tone = mount_state(m)
+			local cur = (m.observed or {}).currentRevision or {}
+			local _, target = revision_text(m.desired)
+			return item({
+				key = "overview-mount:" .. tostring(m.path), role = "overview-mount", title = ui.span(tostring(m.path), "strong"),
+				state = ui.span(if stale then "Was " .. lower(what) else what, if stale then "muted" else tone),
+				lines = { sub(ui.span(tostring(cur.branch or target), "mono muted")) },
+				tip = "Show the repositories of this workspace", open = act("ws.tab", "repositories"),
+			})
+		end))
+	elseif mounts > 0 and (not st or st.loading) then
+		table.insert(kids, ui.progress(nil, "Reading mount status…"))
+	else
+		table.insert(kids, hint(repos_text(s, w)))
+	end
+	table.insert(kids, section("Folder"))
+	table.insert(kids, folder_row(tostring(w.path)))
 	local activity = activity_section(files)
 	if activity then
 		for _, n in activity do table.insert(kids, n) end
 	end
-	for _, n in notes_section(files) do table.insert(kids, n) end
+	for _, n in notes_section(files, leaves) do table.insert(kids, n) end
 	return kids
 end
+
 
 -- The mirror whose checked-out tree `s.browse` shows.
 local function browsed_mirror(s)
@@ -1291,27 +1541,27 @@ local function mirror_detail(s)
 	local kids = {}
 	local path = tostring((b and b.root) or (m and m.path) or "")
 	if m then
-		local tone = if m.linked == false then "error" elseif m.isClean then "success" else "warning"
-		local status = if m.linked == false then "unlinked" elseif m.isClean then "clean" else "edited"
-		local facts_rows = {
-			{ ui.span("Status", "muted"), ui.span(status, tone) },
-			{ ui.span("Branch", "muted"), ui.span(tostring(m.branch or "?"), "mono") },
-			{ ui.span("Path", "muted"), ui.span(path, "mono") },
-		}
 		local ahead, behind = tonumber(m.ahead) or 0, tonumber(m.behind) or 0
-		if ahead > 0 or behind > 0 then
-			table.insert(facts_rows, 3, { ui.span("Drift", "muted"), ui.span("↑" .. ahead .. " ahead · ↓" .. behind .. " behind") })
-		end
+		local status = if m.linked == false then "Unlinked" elseif m.isClean then "Clean" else "Edited"
+		local tone = if m.linked == false then "error" elseif m.isClean then "success" else "warning"
+		local owner = mirror_owner(m)
+		local facts_rows = {}
+		if owner then table.insert(facts_rows, { ui.span("Owner", "muted"), ui.span(owner) }) end
+		table.insert(facts_rows, { ui.span("Branch", "muted"), ui.span(tostring(m.branch or "?"), "mono") })
+		table.insert(facts_rows, { ui.span("Status", "muted"), {
+			ui.span(status, tone), ui.span(if ahead > 0 or behind > 0 then "  " .. ahead .. " ahead, " .. behind .. " behind" else "", "muted"),
+		} })
 		table.insert(kids, ui.kv(facts_rows))
 		local tools = {}
 		if m.linked ~= false then
-			table.insert(tools, button("Git", act("git", tostring(m.path)), { icon = "git-branch", title = "Open Git for this mirror" }))
-			table.insert(tools, button("Sync", act("mirror.sync", tostring(m.name)), { icon = "refresh", title = "Sync this mirror (keeps local edits)" }))
+			table.insert(tools, button("Sync", act("mirror.sync", tostring(m.name)), { icon = "refresh", title = "Sync this mirror (keeps local edits)", size = "md" }))
+			table.insert(tools, button("Open Git", act("git", tostring(m.path)), { icon = "git-branch", title = "Open Git for this mirror", size = "md" }))
 		end
-		table.insert(tools, button("", act("copy", path), { icon = "copy", variant = "quiet", title = "Copy path" }))
-		table.insert(kids, with(ui.row(tools), { key = "mirror-actions", role = role("actions") }))
+		if #tools > 0 then table.insert(kids, with(ui.row(tools), { key = "mirror-actions", role = role("actions") })) end
 	end
-	table.insert(kids, section("Files", nil, nil))
+	table.insert(kids, section("Folder"))
+	table.insert(kids, folder_row(path))
+	table.insert(kids, section("Files"))
 	if b and b.root then
 		table.insert(kids, file_tree(b))
 	else
@@ -1326,49 +1576,112 @@ end
 
 local function mirrors(s)
 	local p = View.page(s, "mirrors")
-	local kids = {
-		collection_head("Mirrors", p, ui.row({
-			button("", "mirror.add", { icon = "plus", variant = "quiet", title = "Add a mirror (dev mirror add)" }),
-			button("", "search", { icon = "search", variant = "quiet", title = "Search the mirrors' code (dev qmd search)" }),
-			button("Sync all", act("mirror.sync", ""), { icon = "refresh", variant = "quiet", title = "Sync every mirror (keeps local edits)" }),
-		})),
-	}
-	if s.mirrors_error then table.insert(kids, error_card("Could not refresh mirrors", s.mirrors_error, "mirrors-error")) end
+	local kids = {}
+	if s.mirrors_error then table.insert(kids, error_card("Could not refresh mirrors", s.mirrors_error, "mirrors-error"))
+	elseif s.load_error then table.insert(kids, problem(s)) end
+	if #s.mirrors == 0 and #kids > 0 then return kids end
 	if s.mirrors_stale and #s.mirrors > 0 then table.insert(kids, hint("Showing the last successful mirror list, not current observations.")) end
-	if #p.rows == 0 then
-		table.insert(kids, hint(if #s.mirrors == 0 then "No mirrors in this root. Add one with the + button." else "No mirror matches the filter."))
+	if #s.mirrors == 0 then
+		table.insert(kids, if s.loading then ui.progress(nil, "Reading mirrors…")
+			else empty("database", "No mirrors in this root", "A mirror is a read copy of a repository that new workspaces start from.",
+				button("Add a mirror", "mirror.add", { icon = "plus", variant = "primary" })))
 		return kids
 	end
-	local rows = {}
-	for _, m in p.rows do
-		table.insert(rows, mirror_row(m))
+	table.insert(kids, section(counted(p, "mirror", "mirrors"), nil, with(ui.row({
+		button("", "search", { icon = "code", variant = "quiet", title = "Search the mirrors' code (dev qmd search)" }),
+		button("Sync all", act("mirror.sync", ""), { icon = "refresh", variant = "quiet", title = "Sync every mirror (keeps local edits)" }),
+	}), { role = role("tools") })))
+	if #p.rows == 0 then
+		table.insert(kids, empty("search", "No matching mirrors", "The filter looks at names, owners, projects, branches and paths."))
+		return kids
 	end
-	table.insert(kids, with(ui.col(rows), { key = "mirror-all", role = role("list") }))
+	table.insert(kids, list("mirror-all", p.rows, p.headings, mirror_row))
 	local pg = pager("mirrors", p)
 	if pg then table.insert(kids, pg) end
 	return kids
 end
 
+-- What narrows the loaded pull requests beyond Mine and All, as chips that open the filters; nil when nothing does.
+local function pr_chips(query)
+	local chips = {}
+	for _, f in {
+		{ "", if query.status ~= "open" then query.status else nil }, { "Repository ", query.repo }, { "Provider ", query.provider },
+		{ "Project ", query.project }, { "Workspace ", query.ws }, { "Label ", query.label },
+	} do
+		if f[2] ~= nil and f[2] ~= "" then
+			local text = f[1] .. tostring(f[2])
+			table.insert(chips, with(ui.badge(string.upper(string.sub(text, 1, 1)) .. string.sub(text, 2), "accent"), {
+				actions = { click = "prs.filters" }, title = "Change the filters",
+			}))
+		end
+	end
+	if #chips == 0 then return nil end
+	table.insert(chips, button("Clear", "prs.filters.reset", { variant = "quiet", title = "Back to your open pull requests" }))
+	return with(ui.row(chips), { role = role("chips"), key = "pr-chips" })
+end
+
+-- Source and target are separate nodes so each one is shortened to the panel width on its own (panel.css).
+local function pr_branches(source: string, target: string)
+	return with(ui.row({
+		with(ui.text(ui.span(source, "mono")), { role = role("pr-branch") }),
+		with(ui.text(ui.span("→", "muted")), { role = role("pr-arrow") }),
+		with(ui.text(ui.span(target, "mono")), { role = role("pr-branch") }),
+	}), { role = role("pr-branches"), key = "branches", title = source .. " → " .. target })
+end
+
+local function pr_row(pr, index: number)
+	local source, target = tostring(pr.sourceBranch or "?"), tostring(pr.targetBranch or "?")
+	local id = "#" .. tostring(pr.id or "?")
+	local where = id .. "  " .. tostring(pr.repository or "?")
+	if type(pr.author) == "string" and pr.author ~= "" then where ..= ", " .. pr.author end
+	local tip = { id .. " " .. tostring(pr.title or ""), source .. " → " .. target }
+	for _, field in { { "Created", pr.createdAt }, { "Updated", pr.updatedAt } } do
+		local relative = age(field[2])
+		if relative then table.insert(tip, field[1] .. " " .. relative .. " ago: " .. field[2]) end
+	end
+	local updated = age(pr.updatedAt)
+	local url = if type(pr.url) == "string" then pr.url else nil
+	if url then table.insert(tip, "Click for details") end
+	return item({
+		key = "pr:" .. tostring(pr.tenant or pr.organization or "") .. ":" .. tostring(pr.provider or "") .. ":" .. tostring(pr.project or "") .. ":" .. tostring(pr.repository or "") .. ":" .. tostring(pr.id or index),
+		role = "pr", title = ui.span(bounded(pr.title, 200), "strong"), state = if pr.isDraft then ui.span("Draft", "muted") else nil,
+		lines = {
+			sub(ui.span(where, "muted"), if updated then "Updated " .. updated else "Updated not reported"),
+			pr_branches(source, target),
+		},
+		tip = table.concat(tip, "\n"), open = if url then act("pr", url) else nil,
+		tools = if url then {
+			button("", act("pr.checkout", url), { icon = "branch", variant = "quiet", title = "Check out as workspace" }),
+			button("", act("url", url), { icon = "open", variant = "quiet", title = "Open in the browser" }),
+		} else nil,
+	})
+end
+
 local function prs(s)
 	local p = View.page(s, "prs")
 	local query = s.pr_query or {}
-	local busy = s.busy.pull_requests ~= nil
-	local scope = query.scope == "all" and "All PRs" or "Associated with me"
-	local status = query.status or "open"
-	local active = { "Showing " .. scope, status }
-	for _, field in { { "repo", query.repo }, { "provider", query.provider }, { "project", query.project }, { "workspace", query.ws }, { "label", query.label } } do
-		if field[2] ~= nil and field[2] ~= "" then table.insert(active, field[1] .. "=" .. tostring(field[2])) end
-	end
-	local controls = ui.row({
-		button("Associated with me", "prs.scope=mine", { variant = "quiet", on = query.scope ~= "all", disabled = if busy then "Pull requests are loading" else nil }),
-		button("All PRs", "prs.scope=all", { variant = "quiet", on = query.scope == "all", disabled = if busy then "Pull requests are loading" else nil }),
-		button("Filters", "prs.filters", { icon = "filter", variant = "quiet", disabled = if busy then "Pull requests are loading" else nil }),
-		button("Reset", "prs.filters.reset", { variant = "quiet", disabled = if busy then "Pull requests are loading" else nil }),
-		button("Fetch live", "prs.live", { icon = "cloud", variant = "quiet", title = "Fetch pull requests from providers (network)", disabled = if busy then "Pull requests are loading" else nil }),
+	local busy = if s.busy.pull_requests ~= nil then "Pull requests are loading" else nil
+	local all = query.scope == "all"
+	local count = if not s.prs then nil elseif p.total ~= p.of then string.format("%d of %d", p.total, p.of) else p.of
+	local kids = {
+		with(ui.row({
+			with(ui.row({
+				button("Mine", "prs.scope=mine", { variant = "seg", on = not all, count = if all then nil else count, title = "Pull requests associated with me", disabled = busy }),
+				button("All", "prs.scope=all", { variant = "seg", on = all, count = if all then count else nil, title = "Every pull request dev knows", disabled = busy }),
+			}), { class = "segments" }),
+			with(ui.row({
+				button("", "prs.filters", { icon = "filter", variant = "quiet", title = "Filters", disabled = busy }),
+				button("Fetch live", "prs.live", {
+					icon = "cloud", variant = "quiet", disabled = busy,
+					title = "This list is what dev cached. Fetch pull requests from the providers now (network)",
+				}),
+			}), { role = role("tools") }),
+		}), { role = role("section"), key = "pr-controls" }),
+	}
+	local chips = pr_chips({
+		status = query.status or "open", repo = query.repo, provider = query.provider, project = query.project, ws = query.ws, label = query.label,
 	})
-	local kids = { collection_head("Pull requests", p, controls) }
-	table.insert(active, "cached results; Fetch live refreshes providers. Text search filters loaded results only.")
-	table.insert(kids, hint(table.concat(active, " · ")))
+	if chips then table.insert(kids, chips) end
 	if s.prs_error then
 		table.insert(kids, error_card("Could not read pull requests", s.prs_error, "prs-error"))
 		if s.prs then table.insert(kids, hint("Showing the last successful pull request list, not current observations.")) end
@@ -1378,84 +1691,43 @@ local function prs(s)
 		table.insert(kids, hint("Showing pull requests from the providers that responded."))
 	end
 	if not s.prs then
-		if not s.prs_error then table.insert(kids, hint("Reading the cache…")) end
+		if not s.prs_error and not s.busy.pull_requests then table.insert(kids, ui.progress(nil, "Reading the cache…")) end
 		return kids
 	end
 	if #s.prs == 0 then
-		table.insert(kids, hint("No pull requests to display."))
+		table.insert(kids, empty("merge", "No pull requests", if chips then "Nothing in dev's cache matches these filters."
+			else "Nothing in dev's cache. Fetch live asks the providers."))
 		return kids
 	end
 	if #p.rows == 0 then
-		table.insert(kids, hint("No pull request matches the filter."))
+		table.insert(kids, empty("search", "No matching pull requests", "The filter only looks at the " .. tostring(p.of) .. " loaded here."))
 		return kids
 	end
-	local rows = {}
-	for i, pr in p.rows do
-		local who = tostring(pr.author or "?")
-		local where = tostring(pr.repository or "?") .. " · " .. tostring(pr.sourceBranch or "?") .. " → " .. tostring(pr.targetBranch or "?")
-		local kidsrow = {
-			ui.text({ ui.span("#" .. tostring(pr.id or "?") .. "  ", "accent"), ui.span(bounded(pr.title, 120), "strong"), ui.span(if pr.isDraft then "  draft" else "", "warning") }),
-			ui.text(ui.span(where .. " · " .. who, "muted")),
-		}
-		local dates = pr_dates(pr)
-		if dates ~= "" then
-			local full = {}
-			for _, field in { { "Created", pr.createdAt }, { "Updated", pr.updatedAt } } do
-				if age(field[2]) then table.insert(full, field[1] .. ": " .. field[2]) end
-			end
-			table.insert(kidsrow, with(ui.text(ui.span(dates, "muted")), { title = table.concat(full, "\n"), role = role("pr-dates") }))
-		end
-		local tools = {}
-		if type(pr.url) == "string" then
-			table.insert(tools, button("Details", act("pr", pr.url), { icon = "info" }))
-			table.insert(tools, button("Check out as workspace", act("pr.checkout", pr.url), { icon = "branch" }))
-			table.insert(tools, button("", act("url", pr.url), { icon = "open", variant = "quiet", title = "Open in the browser" }))
-		end
-		table.insert(kidsrow, with(ui.row(tools), { role = role("actions") }))
-		table.insert(rows, with(ui.col(kidsrow), {
-			key = "pr:" .. tostring(pr.tenant or pr.organization or "") .. ":" .. tostring(pr.provider or "") .. ":" .. tostring(pr.project or "") .. ":" .. tostring(pr.repository or "") .. ":" .. tostring(pr.id or i),
-			role = role("pr"),
-		}))
-	end
-	table.insert(kids, with(ui.col(rows), { key = "pr-list", role = role("list") }))
+	local index = 0
+	table.insert(kids, list("pr-list", p.rows, nil, function(pr)
+		index += 1
+		return pr_row(pr, index)
+	end))
 	local pg = pager("prs", p)
 	if pg then table.insert(kids, pg) end
 	return kids
 end
 
 local function roots(s)
-	local kids = { section("Dev roots", #s.roots, nil) }
+	local kids = { hint("Only this plugin reads another root: it does not run dev use. Picking the default root goes back to following dev.") }
 	if s.roots_error then
 		table.insert(kids, hint("dev roots failed: " .. tostring(s.roots_error.message)))
 	end
 	local active = Store.root_entry(s, s.active_root)
-	local rows = {}
-	for _, r in s.roots do
+	table.insert(kids, list("root-list", s.roots, nil, function(r)
 		local here = r == active
-		local tags = {}
-		if r.isDefault then
-			table.insert(tags, ui.badge("default", "accent"))
-		end
-		if here then
-			table.insert(tags, ui.badge("in use", "success"))
-		end
-		table.insert(rows, with(ui.col({
-			with(ui.row({
-				with(ui.text(ui.span(tostring(r.alias), "strong")), { role = role("ws-name") }),
-				with(ui.row(tags), { role = role("tags") }),
-			}), { role = role("ws-top") }),
-			ui.text(ui.span(tostring(r.path), "muted")),
-		}), {
-			key = "root:" .. tostring(r.path),
-			role = role(if here then "ws-active" else "ws"),
-			title = if here then "This panel reads this root" else "Read this root instead",
-			actions = { click = act("root", tostring(r.path)) },
-		}))
-	end
-	if #rows > 0 then
-		table.insert(kids, with(ui.col(rows), { key = "root-list", role = role("list") }))
-	end
-	table.insert(kids, hint("Applies to this plugin only (sidebar and panel); it does not run dev use. Picking the default root goes back to following dev."))
+		return item({
+			key = "root:" .. tostring(r.path), role = if here then "ws-active" else "ws", title = ui.span(tostring(r.alias), "strong"),
+			state = { ui.span(if here then "In use" else "", "accent"), ui.span(if r.isDefault then (if here then ", default" else "Default") else "", "muted") },
+			lines = { sub(ui.span(tostring(r.path), "mono muted")) }, open = act("root", tostring(r.path)),
+			tip = tostring(r.path) .. "\n" .. (if here then "This panel reads this root" else "Click to read this root instead"),
+		})
+	end))
 	return kids
 end
 
@@ -1511,6 +1783,20 @@ local function record(data)
 	return data or {}
 end
 
+-- The head of a pull request or a work item: its number, its title and what state it is in.
+local function record_head(number: string, title: string, state: string?, tone: string?)
+	local line = { ui.text(ui.span(number, "muted")) }
+	if state and state ~= "" then
+		table.insert(line, ui.badge(string.upper(string.sub(state, 1, 1)) .. string.sub(state, 2), tone or "muted"))
+	end
+	return with(ui.col({ with(ui.text(ui.span(title)), { role = role("record-title") }), ui.row(line) }), { role = role("record"), key = "record" })
+end
+
+local function description(text: string): { any }
+	if text == "" then return {} end
+	return { section("Description"), with(ui.text(bounded(text, 2000)), { role = role("prose") }) }
+end
+
 local function pr_detail(s)
 	local waiting = pending(s.pr, "pull request")
 	if waiting then
@@ -1518,68 +1804,67 @@ local function pr_detail(s)
 	end
 	local p = record(s.pr.data)
 	local detail_facts = {
-		{ "Status", p.status },
-		{ "Branches", tostring(p.sourceBranch or "?") .. " → " .. tostring(p.targetBranch or "?") },
 		{ "Repository", p.repository },
 		{ "Project", p.project },
 		{ "Author", p.author },
 	}
 	for _, field in pr_date_facts(p) do table.insert(detail_facts, field) end
+	local status = if p.isDraft then "Draft" elseif type(p.status) == "string" then p.status else nil
 	local kids = {
-		ui.text({ ui.span("#" .. tostring(p.id or "?") .. "  ", "accent"), ui.span(tostring(p.title or s.pr.key), "strong"), ui.span(if p.isDraft then "  draft" else "", "warning") }),
-		facts(detail_facts),
+		record_head("#" .. tostring(p.id or "?"), tostring(p.title or s.pr.key), status, if p.isDraft then "muted" elseif lower(status) == "open" or lower(status) == "active" then "success" else "accent"),
+		pr_branches(tostring(p.sourceBranch or "?"), tostring(p.targetBranch or "?")),
 	}
-	local body = plain(p.description)
-	if body ~= "" then
-		table.insert(kids, ui.text(ui.span(bounded(body, 2000), "muted")))
-	end
-	local tools = {}
 	if type(p.url) == "string" then
-		table.insert(tools, button("Check out as workspace", act("pr.checkout", p.url), { icon = "branch", variant = "primary" }))
-		table.insert(tools, button("Open in browser", act("url", p.url), { icon = "open" }))
-		table.insert(tools, button("", act("copy", p.url), { icon = "copy", variant = "quiet", title = "Copy URL" }))
+		table.insert(kids, with(ui.row({
+			button("Check out", act("pr.checkout", p.url), { icon = "branch", variant = "primary", title = "Check out as workspace", size = "md" }),
+			button("Open in browser", act("url", p.url), { icon = "open", size = "md" }),
+			button("", act("copy", p.url), { icon = "copy", variant = "quiet", title = "Copy URL", size = "md" }),
+		}), { key = "pr-actions", role = role("actions") }))
 	end
-	table.insert(kids, with(ui.row(tools), { key = "pr-actions", role = role("actions") }))
+	table.insert(kids, facts(detail_facts))
+	for _, n in description(plain(p.description)) do table.insert(kids, n) end
 	return kids
+end
+
+-- Only work in progress is coloured; the state names are the ones Azure DevOps processes ship with.
+local WI_AT_WORK = { active = true, committed = true, doing = true, ["in progress"] = true, ["in review"] = true }
+local function wi_tone(state: any): string
+	return if WI_AT_WORK[lower(state)] then "accent" else "muted"
 end
 
 local function wis(s)
 	local p = View.page(s, "wis")
-	local kids = {
-		collection_head("Work items", p, button("Fetch live", "wis.live", { icon = "cloud", variant = "quiet", title = "dev wi list (network)" })),
-	}
+	local live = button("Fetch live", "wis.live", {
+		icon = "cloud", variant = "quiet", title = "This list is what dev cached. Fetch work items from the provider now (dev wi list, network)",
+	})
 	if not s.wis then
-		table.insert(kids, hint("Reading the cache…"))
-		return kids
+		return if s.busy.work_items then {} else { ui.progress(nil, "Reading the cache…") }
 	end
+	local kids = { section(counted(p, "work item", "work items"), nil, live) }
 	if #s.wis == 0 then
-		table.insert(kids, hint("No work items in the cache. Fetch live or sync providers."))
+		table.insert(kids, empty("list-checks", "No work items", "Nothing in dev's cache. Fetch live asks the provider."))
 		return kids
 	end
 	if #p.rows == 0 then
-		table.insert(kids, hint("No work item matches the filter."))
+		table.insert(kids, empty("search", "No matching work items", "The filter only looks at the " .. tostring(p.of) .. " loaded here."))
 		return kids
 	end
-	local rows = {}
-	for i, w in p.rows do
-		local meta = { "#" .. tostring(w.id or "?") }
-		for _, v in { w.type, w.state, w.assignedTo } do
-			if v ~= nil and v ~= "" and v ~= tern.json.null then
-				table.insert(meta, tostring(v))
-			end
-		end
+	local index = 0
+	table.insert(kids, list("wi-list", p.rows, nil, function(w)
+		index += 1
+		local function known(v) return if v ~= nil and v ~= "" and v ~= tern.json.null then tostring(v) else nil end
 		local ref = Store.work_item_action_value(w)
-		local tools = { button("Details", if ref then act("wi", ref) else nil, { icon = "info", disabled = if ref then nil else "This cached record lacks its tenant or project; fetch live to refresh it" }) }
-		if type(w.url) == "string" then
-			table.insert(tools, button("", act("url", w.url), { icon = "open", variant = "quiet", title = "Open in the browser" }))
-		end
-		table.insert(rows, with(ui.col({
-			ui.text(ui.span(bounded(w.title, 120), "strong")),
-			ui.text(ui.span(table.concat(meta, " · "), "muted")),
-			with(ui.row(tools), { role = role("actions") }),
-		}), { key = "wi:" .. tostring(w.tenant or "") .. ":" .. tostring(w.project or "") .. ":" .. tostring(w.id or i), role = role("pr") }))
-	end
-	table.insert(kids, with(ui.col(rows), { key = "wi-list", role = role("list") }))
+		local title, state, person = tostring(w.title or ""), known(w.state), known(w.assignedTo)
+		local id = "#" .. tostring(w.id or "?")
+		return item({
+			key = "wi:" .. tostring(w.tenant or "") .. ":" .. tostring(w.project or "") .. ":" .. tostring(w.id or index), role = "wi",
+			title = ui.span(bounded(title, 200), "strong"), state = if state then ui.span(state, wi_tone(state)) else nil,
+			lines = { sub(ui.span(id .. (if known(w.type) then "  " .. tostring(w.type) else ""), "muted"), person) },
+			open = if ref then act("wi", ref) else nil,
+			tip = id .. " " .. title .. "\n" .. (if ref then "Click for details" else "No details: this cached record lacks its tenant or project; fetch live to refresh it"),
+			tools = if type(w.url) == "string" then { button("", act("url", w.url), { icon = "open", variant = "quiet", title = "Open in the browser" }) } else nil,
+		})
+	end))
 	local pg = pager("wis", p)
 	if pg then table.insert(kids, pg) end
 	return kids
@@ -1591,29 +1876,21 @@ local function wi_detail(s)
 		return waiting
 	end
 	local w = record(s.wi.data)
-	local kids = {
-		ui.text(ui.span(tostring(w.title or ("#" .. s.wi.key)), "strong")),
-		facts({
-			{ "Id", w.id },
-			{ "Type", w.type },
-			{ "State", w.state },
-			{ "Assigned to", w.assignedTo },
-			{ "Author", w.author },
-			{ "Project", w.project },
-			{ "Area", w.areaPath },
-			{ "Iteration", w.iterationPath },
-		}),
-	}
-	local body = plain(w.description)
-	if body ~= "" then
-		table.insert(kids, ui.text(ui.span(bounded(body, 2000), "muted")))
-	end
+	local kids = { record_head("#" .. tostring(w.id or "?") .. (if type(w.type) == "string" then "  " .. w.type else ""), tostring(w.title or ("#" .. s.wi.key)), if type(w.state) == "string" then w.state else nil, wi_tone(w.state)) }
 	if type(w.url) == "string" then
 		table.insert(kids, with(ui.row({
-			button("Open in browser", act("url", w.url), { icon = "open", variant = "primary" }),
-			button("", act("copy", w.url), { icon = "copy", variant = "quiet", title = "Copy URL" }),
+			button("Open in browser", act("url", w.url), { icon = "open", variant = "primary", size = "md" }),
+			button("Copy URL", act("copy", w.url), { icon = "copy", size = "md" }),
 		}), { key = "wi-actions", role = role("actions") }))
 	end
+	table.insert(kids, facts({
+		{ "Assigned to", w.assignedTo },
+		{ "Author", w.author },
+		{ "Project", w.project },
+		{ "Area", w.areaPath },
+		{ "Iteration", w.iterationPath },
+	}))
+	for _, n in description(plain(w.description)) do table.insert(kids, n) end
 	return kids
 end
 
@@ -1624,47 +1901,39 @@ local function snippet(text: any): string
 	return (string.gsub(t, "%s+", " "))
 end
 
-local function search(s, opts)
-	local kids = {}
+local function search(s, _opts)
 	local q = s.search
-	local count = if q and q.results then #q.results else nil
-	table.insert(kids, section("Search", count, nil))
 	if not q then
-		table.insert(kids, hint("Type a query and press Enter: qmd searches the indexed mirrors."))
-		return kids
+		return { empty("search", "Search the code in your mirrors", "Type a query and press Enter. qmd looks in every indexed mirror.") }
 	end
 	if q.loading then
-		table.insert(kids, ui.progress(nil, "Searching for " .. q.query .. "…"))
-		return kids
+		return { ui.progress(nil, "Searching for " .. q.query .. "…") }
 	end
 	if q.error then
-		table.insert(kids, with(card({ ui.span("Search failed", "strong") }, { ui.text(tostring(q.error.message)) }, {
-			icon = "warn",
-			meta = { ui.span(tostring(q.error.code), "muted") },
-		}), { key = "search-error", tone = "error" }))
-		return kids
+		return { error_card("Search failed", q.error, "search-error") }
 	end
 	if #q.results == 0 then
-		table.insert(kids, hint("Nothing matches " .. q.query .. ". Run qmd update after mirrors change."))
-		return kids
+		return { empty("search", "Nothing matches", "No result for " .. q.query .. ". Run qmd update after mirrors change.") }
 	end
-	local rows, stale = {}, false
-	for i, h in q.results do
+	local index, stale = 0, false
+	local rows = list("hit-list", q.results, nil, function(h)
+		index += 1
 		local file = tostring(h.file or "?")
 		local on_disk = not string.match(file, "^%a+://")
 		stale = stale or not on_disk
 		local where = (string.match(file, "[^/\\]+$") or file) .. ":" .. tostring(h.line or 1)
-		table.insert(rows, with(ui.col({
-			ui.text({ ui.span(bounded(h.title or where, 100), "strong"), ui.span("  " .. where, "muted") }),
-			ui.text(ui.span(bounded(snippet(h.snippet), 160), "muted")),
-		}), {
-			key = "hit:" .. tostring(h.docid or i) .. ":" .. tostring(i),
-			role = role("ws"),
-			title = file .. (if on_disk then "\nClick to open at line " .. tostring(h.line or 1) else "\nNot on disk since the last index; click copies it"),
-			actions = { click = act("hit", tostring(i)) },
-		}))
-	end
-	table.insert(kids, with(ui.col(rows), { key = "hit-list", role = role("list") }))
+		return item({
+			key = "hit:" .. tostring(h.docid or index) .. ":" .. tostring(index), role = "hit",
+			title = ui.span(bounded(h.title or where, 200), "strong"),
+			lines = {
+				sub(ui.span(where, "mono muted")),
+				with(ui.text(ui.span(bounded(snippet(h.snippet), 240), "muted")), { class = "clamp" }),
+			},
+			tip = file .. (if on_disk then "\nClick to open at line " .. tostring(h.line or 1) else "\nNot on disk since the last index; click copies it"),
+			open = act("hit", tostring(index)),
+		})
+	end)
+	local kids = { section(plural(#q.results, "result", "results")), rows }
 	if stale then
 		table.insert(kids, hint("qmd:// results are not where the index saw them; run qmd update to open them."))
 	end
@@ -1679,30 +1948,26 @@ local function ask_card(s, field)
 	end
 	local verb = string.upper(string.sub(q.action, 1, 1)) .. string.sub(q.action, 2)
 	return with(ui.col({
-		ui.text(ui.span(q.text, "muted strong")),
+		ui.text(ui.span(q.text, "strong")),
 		field,
 		ui.row({
-			button(verb, "ask.submit", { variant = "primary", icon = q.icon, size = "md" }),
-			button("Cancel", "ask.cancel", { variant = "quiet", size = "md" }),
+			button(verb, "ask.submit", { variant = "primary", icon = q.icon, size = "md", title = "Enter" }),
+			button("Cancel", "ask.cancel", { variant = "quiet", size = "md", title = "Escape" }),
 		}),
-		hint("Enter: " .. q.action .. " · Esc cancels"),
 	}), { key = "ask", role = role("form") })
 end
 
 -- `opts.filter`: the native collection input (home, mirrors, prs, wis), a direct child of the root; `opts.query`:
--- the mirror search field; `opts.ask`: the field of `s.ask`. The toolbar, crumb, filter and alerts stay fixed;
--- only `devcli.body` scrolls. New, Add and Settings are not rendered here: the host layers them as overlays.
-function View.render(s, opts): (any, any)
+-- the mirror search field; `opts.ask`: the field of `s.ask`. The header, filter and alerts stay fixed; only
+-- `devcli.body` scrolls. New, Add and Settings are not rendered here: the host layers them as overlays.
+function View.render(s, opts): any
 	opts = opts or {}
 	local screen = s.screen
-	local kids = { toolbar(s) }
 	local title = if screen == "ws" then tostring(s.selected or "?") elseif screen == "mirror" then (browsed_mirror(s) or {}).name or "Mirror" else DETAIL_TITLE[screen]
 	if screen == "mirror" and not (browsed_mirror(s) or {}).name and s.browse and s.browse.root then
 		title = (s.browse and s.browse.name) or string.match(tostring(s.browse.root), "[^/\\]+$") or "Mirror"
 	end
-	if title then
-		table.insert(kids, crumb(s, tostring(title)))
-	end
+	local kids = { if title then crumb(s, tostring(title), if screen == "ws" then workspace_menu(s) else nil) else header(s) }
 	if COLLECTION[screen] and opts.filter then
 		table.insert(kids, opts.filter)
 	elseif screen == "search" and opts.query then
@@ -1726,7 +1991,7 @@ function View.render(s, opts): (any, any)
 	end
 	local body
 	if screen == "ws" then
-		body = workspace(s)
+		body = workspace(s, opts.leaves or {})
 	elseif screen == "mirror" then
 		body = mirror_detail(s)
 	elseif screen == "worksets" then
@@ -1748,17 +2013,17 @@ function View.render(s, opts): (any, any)
 	else
 		body = home(s)
 	end
-	table.insert(kids, with(ui.col(body), { role = role("body"), key = "body" }))
-	local main = with(ui.col(kids), { role = role("root"), key = "root" })
-	local foot = { ui.span(tostring(#s.workspaces) .. " workspaces · " .. tostring(#s.mirrors) .. " mirrors", "muted") }
-	if s.loaded_at then
-		table.insert(foot, ui.span("  · " .. os.date("%H:%M", s.loaded_at), "muted"))
-	end
-	local dock = with(ui.row({ ui.text(foot) }), { role = role("dock") })
-	return main, dock
+	-- Each screen is its own scroller, so opening one never starts halfway down.
+	table.insert(kids, with(ui.col(body), { role = role("body"), key = "body:" .. screen .. ":" .. tostring(title or "") }))
+	return with(ui.row({ rail(s), with(ui.col(kids), { role = role("main"), key = "main" }) }), { role = role("root"), key = "root" })
 end
 
 View.bounded = bounded
+View.act = act
+View.list = list
+View.empty = empty
+View.pager = pager
+View.counted = counted
 View.button = button
 View.hint = hint
 View.with = with

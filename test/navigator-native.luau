@@ -19,24 +19,23 @@ local panel = Shim.blocks.panel
 local cx = { pane = 880, render = function() end, frame = function() end, open = function() end, toast = function() end }
 table.insert(Shim.panes, { pane = cx.pane })
 local state = panel.init(cx, {}, nil)
-panel.resize(state, 80, 30, cx)
 state.store.screen = "prs"
-state.fields.f_filter = { text = "review é😀", cursor = #"review é😀" }
+state.fields.f_filter = { text = "review é😀" }
 panel.event(state, { ev = "action", act = "create" }, cx)
 assert(state.store.screen == "prs", "Opening New must not replace the inspected pull-request collection")
-assert(#panel.view(state, cx).layer.c > 0, "New must be a floating dialog above the existing collection")
+assert(#panel.model(state, cx).layer.c > 0, "New must be a floating dialog above the existing collection")
 panel.key(state, { name = "escape" }, cx)
 assert(state.store.modal == nil, "Escape must dismiss New")
 assert(state.store.screen == "prs", "Cancel must return to the inspected pull-request collection")
 assert(state.fields.f_filter.text == "review é😀", "Cancel must preserve the collection query, including Unicode")
 panel.event(state, { ev = "action", act = "settings" }, cx)
-assert(#panel.view(state, cx).layer.c > 0, "Settings must float over the same inspected collection")
+assert(#panel.model(state, cx).layer.c > 0, "Settings must float over the same inspected collection")
 panel.key(state, { name = "escape" }, cx)
-assert(#panel.view(state, cx).layer.c == 0 and state.store.screen == "prs", "Escape must clear the dialog region without navigation")
+assert(#panel.model(state, cx).layer.c == 0 and state.store.screen == "prs", "Escape must clear the dialog region without navigation")
 for _ = 1, 3 do
 	panel.event(state, { ev = "action", act = "settings" }, cx)
 	panel.event(state, { ev = "action", act = "modal.close" }, cx)
-	assert(#panel.view(state, cx).layer.c == 0, "Closing Settings must publish an empty layer, not retain its sheet")
+	assert(#panel.model(state, cx).layer.c == 0, "Closing Settings must publish an empty layer, not retain its sheet")
 	assert(state.fields.f_filter.text == "review é😀", "Repeated dialog dismissal must preserve the inspected query")
 end
 -- Settings offer the widget click (popup or open dev) and the floating surface, and persist each choice.
@@ -52,7 +51,7 @@ local settings_cx = table.clone(cx)
 settings_cx.open = function(_, url) table.insert(opened_urls, url) end
 Shim.kv.surface, Shim.kv.widget_click = nil, nil
 panel.event(state, { ev = "action", act = "settings" }, settings_cx)
-local sheet = panel.view(state, settings_cx).layer
+local sheet = panel.model(state, settings_cx).layer
 assert(offers(sheet, "widget_click=popup") and offers(sheet, "widget_click=open") and offers(sheet, "surface=floating"),
 	"Settings must offer the widget click choice and the floating surface")
 panel.event(state, { ev = "action", act = "widget_click", value = "open" }, settings_cx)
@@ -138,115 +137,117 @@ edge_expect(moved and moved.dir == "left" and moved.target == 1, "The saved Left
 assert(#edge_failures == 0, table.concat(edge_failures, "\n"))
 print("sidebar default, edge placement and side preference retained")
 
--- Default sizing is measured in terminal cells, and does not fight a later manual resize.
+-- Tabs `total` cells wide whose layout answers like Tern's: a split keeps shares, a resize shows at once, and the
+-- block hears nothing about its size.
+local function geometry(window, session: number, total: number)
+	local g = { total = total, cols = 0, side = "right", rate = 1, log = {} }
+	window.sessions.current = function() return { id = session, host = 0, name = "Sized" } end
+	window.session.tabs = function() return { { id = window.tab or 7, session = session } } end
+	window.session.layout = function(_, tab)
+		local pane, entry = next(window.native_panes)
+		if not entry or entry.info.tab ~= tab then return { root = { pane = 1 } } end
+		local share = g.cols / g.total
+		return { root = if g.side == "right" then { split = "right", ratio = 1 - share, { pane = 1 }, { pane = pane } }
+			else { split = "right", ratio = share, { pane = pane }, { pane = 1 } } }
+	end
+	local new_block, move = window.new_block, window.layout.move
+	window.new_block = function(self, kind, args, how, opts)
+		g.cols, g.side = opts.ratio * g.total, opts.dir
+		table.insert(g.log, "new")
+		return new_block(self, kind, args, how, opts)
+	end
+	window.layout.move = function(self, pane, target, dir, opts)
+		g.cols, g.side = g.total / 2, dir -- a move splits its target in half
+		table.insert(g.log, "move")
+		return move(self, pane, target, dir, opts)
+	end
+	window.layout.resize = function(_, _pane, dir, cells)
+		assert(cells == math.floor(cells) and cells ~= 0, "Tern resizes by whole cells")
+		g.cols += (if dir == (if g.side == "right" then "left" else "right") then cells else -cells) * g.rate
+		table.insert(g.log, "resize")
+		return true
+	end
+	return g
+end
+local function near(g, want: number, message: string)
+	assert(math.abs(g.cols - want) <= 0.51, message .. ", got " .. tostring(g.cols))
+end
+
 local sized = Shim.window_cx()
-sized.session.layout = function() return { root = { pane = 1 } } end
-local event = sized.session.event
-local mounting = true
-sized.session.event = function(self, pane, ev)
-	if mounting and ev.act == "sidebar.measure" then mounting = false return end
-	event(self, pane, ev)
-end
-local resizes = {}
-sized.layout.resize = function(_, pane, dir, cells)
-	local entry = sized.native_panes[pane]
-	table.insert(resizes, { dir = dir, cells = cells })
-	panel.resize(entry.state, entry.state.cols + cells, 30, entry.cx)
-	return true
-end
+local tabs = geometry(sized, 4, 200)
 Shim.cx = sized
 Shim.kv.sidebar, Shim.kv.surface, Shim.kv.sidebar_side = false, nil, nil
 Shim.commands.sidebar.run(sized)
+-- Before any settle: Tern paints as soon as the call returns.
+near(tabs, 46, "A new sidebar must be 46 cells wide in the call that opens it")
 Shim.settle()
-local sized_pane, sized_entry = next(sized.native_panes)
-assert(#resizes == 1 and resizes[1].dir == "left" and resizes[1].cells == -34,
-	"A new right sidebar must shrink from 80 to 46 terminal columns")
-panel.resize(sized_entry.state, 61, 30, sized_entry.cx)
-focus(sized)
-assert(#resizes == 1, "Ordinary focus and manual resizing must not force the default width again")
-local default_move = sized.layout.move
-sized.layout.move = function(self, pane, target, dir, opts)
-	local ok = default_move(self, pane, target, dir, opts)
-	panel.resize(sized_entry.state, 80, 30, sized_entry.cx)
-	return ok
-end
+table.clear(tabs.log)
 sized.tab = 8
 focus(sized)
-assert(sized_entry.state.cols == 61, "Moving to another tab must preserve the manually chosen width")
-panel.resize(sized_entry.state, 61, 30, sized_entry.cx)
-Shim.route({ url = "devcli://sidebar.side?value=left" }, sized)
-Shim.settle()
-assert(resizes[#resizes].dir == "right", "A left sidebar must resize toward the content on its right")
-assert(sized_entry.state.cols == 61, "Changing sides must preserve the manually chosen width")
-panel.resize(sized_entry.state, 46, 30, sized_entry.cx)
-local move = sized.layout.move
-sized.layout.move = function(self, pane, target, dir, opts)
-	local ok = move(self, pane, target, dir, opts)
-	Shim.tern.timer(20, function() panel.resize(sized_entry.state, 90, 30, sized_entry.cx) end)
-	return ok
-end
+assert(tabs.log[1] == "move" and tabs.log[2] == "resize", "Following a tab must size the sidebar right after the move")
+near(tabs, 46, "Following a tab keeps 46 cells")
+-- A wider window keeps the share, not the cells. That is not a choice of width.
+tabs.total, tabs.cols = 400, tabs.cols * 2
 sized.tab = 9
 focus(sized)
-assert(sized_entry.state.cols == 46, "Sizing must use the destination geometry, not the previous tab's stale width")
-local resize = sized.layout.resize
-sized.layout.resize = function(self, pane, dir, cells)
-	return resize(self, pane, dir, cells + (if math.abs(cells) > 2 then (if cells < 0 then -2 else 2) else 0))
-end
+near(tabs, 46, "A resized window must not be taken for a dragged divider")
+tabs.total, tabs.cols = 200, tabs.cols / 2
 sized.tab = 10
 focus(sized)
-assert(sized_entry.state.cols == 46, "Divider rounding must converge on 46, rather than leave a narrower sidebar")
-sized.layout.move = function(self, pane, target, dir, opts)
-	local ok = move(self, pane, target, dir, opts)
-	panel.resize(sized_entry.state, 45, 30, sized_entry.cx)
-	return ok
-end
-sized.layout.resize = function(self, pane, dir, cells)
-	local whole = math.modf(cells)
-	if whole == 0 then return false end
-	if sized_entry.state.cols == 45 and whole == 1 then whole = 2 end
-	return resize(self, pane, dir, whole)
-end
+
+tabs.cols = 61 -- the user drags the divider
+table.clear(tabs.log)
+focus(sized)
+assert(#tabs.log == 0 and tabs.cols == 61, "Ordinary focus must leave a dragged divider alone")
 sized.tab = 11
 focus(sized)
-assert(sized_entry.state.cols == 46, "A one-column correction must not disappear when the native API uses whole cells")
-print("sidebar default width is 46 terminal columns without overriding manual resizing")
-panel.resize(sized_entry.state, 59, 30, sized_entry.cx)
+near(tabs, 61, "Moving to another tab must preserve the width the user chose")
+Shim.route({ url = "devcli://sidebar.side?value=left" }, sized)
+Shim.settle()
+assert(tabs.side == "left", "Choosing Left must move the sidebar")
+near(tabs, 61, "Changing sides must preserve the width the user chose")
+tabs.rate = 1.3 -- Tern may convert cells against an older geometry
+sized.tab = 12
+focus(sized)
+near(tabs, 61, "Sizing must correct itself when a cell is worth more than expected")
+tabs.rate = 1
+tabs.cols = 59
 Shim.commands.sidebar.run(sized)
 focus(sized)
 assert(next(sized.native_panes) == nil, "A focus event must not restore a hidden sidebar or leave a deck card")
--- On a fresh mount Tern can deliver resize without delivering either measurement event.
-local function drop_measure(self, pane, ev)
-	if ev.act ~= "sidebar.measure" then event(self, pane, ev) end
-end
-sized.session.event = drop_measure
 Shim.commands.sidebar.run(sized)
+near(tabs, 59, "Reopening must restore the width dragged just before it was hidden")
+assert(tabs.side == "left", "Reopening must restore the edge")
 Shim.settle()
-local _, restored = next(sized.native_panes)
-panel.resize(restored.state, 36, 30, restored.cx)
-Shim.settle()
-assert(restored.state.cols == 59 and sized.record.blocks[#sized.record.blocks].opts.dir == "left",
-	"Reopening must restore the chosen width and edge on a fresh block")
+Shim.commands.sidebar.run(sized)
 
--- A tab revealed by Go to may not deliver an initial resize. The host still reports
--- a provisional 80 in cx.cols even when the new split is only 36 cells wide.
-Shim.commands.sidebar.run(sized)
-sized.session.event = event
-local resize = panel.resize
-panel.resize = nil
-Shim.commands.sidebar.run(sized)
-panel.resize = resize
-local _, unmeasured = next(sized.native_panes)
-unmeasured.cx.cols = 80
-local actual = 36
-sized.layout.resize = function(_, pane, _, cells)
-	actual += cells
-	local entry = sized.native_panes[pane]
-	panel.resize(entry.state, actual, 30, entry.cx)
-	return true
-end
+local stuck = Shim.window_cx()
+local wall = geometry(stuck, 5, 60)
+stuck.layout.resize = function() table.insert(wall.log, "resize") return true end
+Shim.cx = stuck
+Shim.kv.sidebar, Shim.kv.sidebar_side = false, nil
+Shim.commands.sidebar.run(stuck)
+assert(#wall.log == 2, "A divider that does not move must not be pushed again")
 Shim.settle()
-assert(actual == 59, "An unmeasured split must recover the chosen width without trusting provisional cx.cols")
-Shim.commands.sidebar.run(sized)
+Shim.commands.sidebar.run(stuck)
+print("sidebar is 46 cells wide in the call that places it, and keeps a dragged width")
+
+-- A command of the window reaches a panel that is already open, through the host half.
+local told = Shim.window_cx()
+Shim.cx = told
+Shim.kv.sidebar, Shim.kv.surface = false, nil
+Shim.commands.sidebar.run(told)
+Shim.settle()
+local told_pane, told_entry = next(told.native_panes)
+assert(not told_entry.state.settings, "The panel opens on its list")
+Shim.commands.settings.run(told)
+assert(next(told.native_panes) == told_pane and told_entry.state.settings and told_entry.model.layer,
+	"The Settings command must open Settings in the panel already open")
+local answer
+told.hosts:send(nil, { pane = 99999, event = { ev = "action", act = "settings" } }):next(function(value) answer = value end)
+assert(answer == false, "A panel that is not running must say so instead of losing the message")
+Shim.commands.sidebar.run(told)
+print("window commands reach an open panel")
 
 -- The native close button is a visibility choice, not a missing pane to recreate.
 local dismissed = Shim.window_cx()
@@ -298,52 +299,3 @@ focus(tab_closed)
 assert(next(tab_closed.native_panes) ~= nil and Shim.kv.sidebar == true,
 	"Closing a whole tab must keep the enabled sidebar following the remaining tab")
 print("native close and park remain hidden; closing a tab retains sidebar following")
-
--- Following a tab must not show the half-width split a move creates: the sidebar takes its width in the
--- same call as the move, before any measurement round trip (which Tern paints in between).
-local follow = Shim.window_cx()
-Shim.cx = follow
-Shim.kv.sidebar, Shim.kv.surface, Shim.kv.sidebar_side = false, nil, nil
-local TOTAL = 200
-local function sidebar_pane() return next(follow.native_panes) end
--- Its own session: earlier scenarios leave a chosen width remembered for session 1.
-follow.sessions.current = function() return { id = 3, host = 0, name = "Follow" } end
-follow.session.tabs = function() return { { id = follow.tab or 7, session = 3 } } end
-follow.session.layout = function(_, tab)
-	local pane = sidebar_pane()
-	local entry = pane and follow.native_panes[pane]
-	if not entry or entry.info.tab ~= tab then return { root = { pane = 1 } } end
-	local cols = (entry.state and entry.state.cols) or 80
-	return { root = { split = "right", ratio = 1 - cols / TOTAL, { pane = 1 }, { pane = pane } } }
-end
-local follow_log = {}
-local follow_event = follow.session.event
-follow.session.event = function(self, pane, ev)
-	if ev.act == "sidebar.measure" then table.insert(follow_log, "measure") end
-	follow_event(self, pane, ev)
-end
-follow.layout.resize = function(_, pane, _, cells)
-	local entry = follow.native_panes[pane]
-	table.insert(follow_log, "resize " .. tostring(cells))
-	panel.resize(entry.state, entry.state.cols + cells, 30, entry.cx)
-	return true
-end
-Shim.commands.sidebar.run(follow)
-Shim.settle()
-local follow_entry = follow.native_panes[sidebar_pane()]
-assert(follow_entry.state.cols == 46, "The sidebar starts at 46 columns")
-local plain_move = follow.layout.move
-follow.layout.move = function(self, pane, target, dir, opts)
-	local ok = plain_move(self, pane, target, dir, opts)
-	table.insert(follow_log, "move")
-	-- A move splits its target in half.
-	panel.resize(follow_entry.state, TOTAL / 2, 30, follow_entry.cx)
-	return ok
-end
-table.clear(follow_log)
-follow.tab = 8
-focus(follow)
-assert(follow_log[1] == "move" and follow_log[2] == "resize -54",
-	"The sidebar must shrink to its width in the same call as the move, got " .. table.concat(follow_log, ", "))
-assert(follow_entry.state.cols == 46, "Following a tab keeps 46 columns")
-print("following a tab never shows the half-width split")

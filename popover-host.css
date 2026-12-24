@@ -1,0 +1,14 @@
+/* Global sheet. Tern mounts a status-bar popover bare in the window's corner, and cannot tell a plugin where its widget
+   sits, so the popup stands at the left edge above the bar, over any widget in the bar's first 500px. */
+.dv:has(> [data-role='devcli.popup']) {
+	position: fixed;
+	left: 12px;
+	bottom: 36px;
+	z-index: 50;
+	width: min(480px, calc(100vw - 24px));
+	height: auto;
+	max-height: min(70vh, 720px);
+	border-radius: 12px;
+	box-shadow: 0 0 0 1px var(--l2), 0 14px 40px rgb(0 0 0 / 36%);
+	overflow: hidden;
+}

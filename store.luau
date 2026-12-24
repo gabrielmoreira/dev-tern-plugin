@@ -6,7 +6,23 @@
 
 local Remedies = require("./remedies")
 local Store = {}
-Store.workspace_sorts = { activity = "Recent activity", name = "Name", created = "Newest created" }
+Store.workspace_sorts = { status = "Status", recent = "Recent activity", created = "Date created", name = "Name" }
+Store.workspace_sort_order = { "status", "recent", "created", "name" }
+
+-- "detailed" (the default) or "compact": how the workspace list ("list_style") and the popup ("popup_style") draw rows.
+function Store.style(key: string): string
+	return if tern.kv.get(key) == "compact" then "compact" else "detailed"
+end
+
+-- The list preferences every surface shares, read again when another one changed them. `moments`: group the two date
+-- orders where nothing happened for a while.
+function Store.preferences(s, style_key: string)
+	local sort = tern.kv.get("workspace_sort")
+	s.workspace_sort = if Store.workspace_sorts[sort] then sort else "status"
+	s.workspace_moments = tern.kv.get("workspace_moments") ~= false
+	s.list_style = Store.style(style_key)
+	return s
+end
 
 local snapshot
 local fail
@@ -34,8 +50,7 @@ export type Failure = {
 }
 
 function Store.new(env: Env)
-	local sort = tern.kv.get("workspace_sort")
-	return {
+	return Store.preferences({
 		env = env,
 		dev = env.dev,
 		root = nil, -- root picked in the UI (kv "root"); nil follows dev's own choice, the default
@@ -44,7 +59,7 @@ function Store.new(env: Env)
 		roots = {},
 		roots_error = nil,
 		workspaces = {},
-		workspace_sort = if Store.workspace_sorts[sort] then sort else "activity",
+		peek = nil, -- the compact row that is open in place
 		mirrors = {},
 		workspaces_stale = false,
 		mirrors_stale = false,
@@ -105,7 +120,7 @@ function Store.new(env: Env)
 		modal_ws = nil,
 		modal_workset = nil,
 		modal_seq = 0,
-	}
+	}, "list_style")
 end
 
 local function redraw(s, cx)
@@ -1546,21 +1561,20 @@ function Store.search(s, cx, query: string)
 	end)
 end
 
--- What each typed question asks; `%s` is the mount.
 local ASKS = {
-	track = { text = "Branch to track in %s", icon = "git-branch", action = "track" },
-	tag = { text = "Tag to pin %s to", icon = "tag", action = "pin" },
-	mirror = { text = "Repository to mirror: URL, path or a name dev knows", icon = "copy", action = "mirror" },
-	search = { text = "Search the mirrors (qmd)", icon = "search", action = "search" },
+	track = { text = "Branch to track in %s", example = "Branch name", icon = "git-branch", action = "track" },
+	tag = { text = "Tag to pin %s to", example = "Tag name", icon = "tag", action = "pin" },
+	mirror = { text = "Repository to mirror", example = "URL, path or a name dev knows", icon = "copy", action = "mirror" },
+	search = { text = "Search the mirrors", example = "Words in the code", icon = "search", action = "search" },
 }
 
--- The question `kind` asks: placeholder, icon and the Enter label.
-function Store.question(kind: string, mount: string?): { text: string, icon: string, action: string }?
+-- The question `kind` asks: what it wants, an example of an answer, the icon and the Enter label.
+function Store.question(kind: string, mount: string?): { text: string, example: string, icon: string, action: string }?
 	local q = ASKS[kind]
 	if not q then
 		return nil
 	end
-	return { text = string.format(q.text, tostring(mount or "")), icon = q.icon, action = q.action }
+	return { text = string.format(q.text, tostring(mount or "")), example = q.example, icon = q.icon, action = q.action }
 end
 
 -- Asks for a typed value: inline in the block (it has fields), a prompt in the window for the sidebar.
@@ -1772,24 +1786,26 @@ end
 -- Every click from either surface lands here as `act` plus an optional `value`.
 function Store.dispatch(s, cx, act: string, value: any)
 	local env = s.env
-	if act == "ws.sort" and s.screen == "home" then
+	if act == "ws.sort" then
 		if Store.workspace_sorts[value] then
-			s.workspace_sort, s.sort_open = value, nil
+			s.workspace_sort = value
 			s.pages.home, s.cursor = 1, nil
 			tern.kv.set("workspace_sort", value)
-		else
-			s.sort_open = not s.sort_open
+			redraw(s, cx)
 		end
+		return
+	elseif act == "ws.moments" then
+		s.workspace_moments = not s.workspace_moments
+		tern.kv.set("workspace_moments", s.workspace_moments)
+		redraw(s, cx)
+		return
+	elseif act == "ws.peek" and value then
+		s.peek = if s.peek == value then nil else value
+		local w = Store.workspace(s, s.peek)
+		if w and (tonumber(w.mountCount) or 0) > 0 then Store.check(s, cx, w.name, { max_age = INSPECT_MAX_AGE }) end
 		redraw(s, cx)
 		return
 	end
-	s.sort_open = nil
-	if act == "ws.more" and s.screen == "ws" then
-		s.workspace_more = not s.workspace_more
-		redraw(s, cx)
-		return
-	end
-	s.workspace_more = nil
 	if act == "refresh" then
 		Store.refresh(s, cx, true)
 		return
@@ -1839,6 +1855,13 @@ function Store.dispatch(s, cx, act: string, value: any)
 		if w then
 			local entry = Store.presence_for(s, w)
 			env.effect(cx, "presence", { name = w.name, path = w.path, agent_pane = entry and entry.agent and entry.agent.pane })
+		end
+		return
+	elseif act == "agent" and value then
+		local pane, name = split_pair(value)
+		local w = name and Store.workspace(s, name)
+		if w and tonumber(pane) then
+			env.effect(cx, "presence", { name = w.name, path = w.path, agent_pane = tonumber(pane) })
 		end
 		return
 	elseif act == "open" and value then

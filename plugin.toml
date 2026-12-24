@@ -6,14 +6,23 @@ description = "Native workspace recipes, searchable repository selection, review
 icon = "layers"
 host = "host.luau"
 window = "window.luau"
-styles = ["devcli.css"]
+# Global: places the status-bar popup above the bar; the entry's own sheet draws it.
+styles = ["popover-host.css"]
+
 [[lenses]]
 id = "dev"
 match = ["dev ls", "dev ls *", "dev ws status", "dev ws status *"]
-
 
 [[blocks]]
 id = "panel"
 title = "dev"
 icon = "layers"
+ui = "panel"
 
+[ui.panel]
+entry = "panel.luau"
+styles = ["panel.css"]
+
+[ui.popover]
+entry = "panel.luau"
+styles = ["panel.css"]

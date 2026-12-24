@@ -31,7 +31,7 @@ local function walk(n)
 	for _, action in (n.p and n.p.actions) or {} do if type(action) == "string" then actions[action] = n end end
 	for _, c in n.c or {} do walk(c) end
 end
-walk(panel.view(state, cx).main)
+walk(panel.model(state, cx).main)
 assert(actions["presence=zulu"], "The native block ignored the window observation instead of exposing the open workspace")
 assert(cx.renders > 0, "A new presence snapshot must repaint the actual native navigator")
 print("PASS window presence snapshots reach native workspace rows")
