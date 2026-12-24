@@ -733,8 +733,13 @@ do
 	check("one unlinked mirror never turns into sync all", #Shim.runs == before, table.concat(Shim.runs[#Shim.runs] or {}, " "))
 	check("explains why it cannot sync", s.failure and s.failure.error.code == "MIRROR_ADMIN_MISSING")
 	click(s, "dismiss")
+	-- Without the shared objects no dev version can rebuild it.
+	local pool = string.gsub(admin, "/repos/.*$", "/git")
+	fs.move(pool, pool .. "-gone")
 	click(s, "mirror.sync=")
 	Shim.settle()
+	pcall(fs.removeDir, pool)
+	fs.move(pool .. "-gone", pool)
 	check("sync all reports the skipped mirror, not done", s.failure == nil and s.notice and s.notice.tone == "warning" and has(s.notice.text, "1 skipped"), s.notice and serde.encode("json", s.notice) or (s.failure and serde.encode("json", s.failure.error)))
 	click(s, "dismiss")
 

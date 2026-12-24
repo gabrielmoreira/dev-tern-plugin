@@ -2054,9 +2054,10 @@ function Store.dispatch(s, cx, act: string, value: any)
 				label = "Sync mirror " .. value,
 				error = {
 					code = "MIRROR_ADMIN_MISSING",
-					message = "dev cannot sync this mirror: its repository under .dev/repos is gone, so the checkout has no branch. "
-						.. "Its files are untouched: copy anything you need from it and move the folder aside first.",
-					nextStep = "dev mirror add <repository> --branch <branch>",
+					message = "This mirror lost its Git data under .dev/repos, so it has no branch to sync by itself. "
+						.. "Sync all mirrors: dev rebuilds it when it can, and its files are kept. "
+						.. "If it stays unlinked, copy anything you need, move the folder aside and add the mirror again.",
+					nextStep = "dev mirror sync",
 					detail = tostring(m.path),
 					details = {},
 				},
