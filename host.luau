@@ -77,6 +77,7 @@ local function shown_fields(state): { [string]: boolean }
 		return Forms.shown(state)
 	elseif state.queries[s.screen] ~= nil then
 		out.f_filter = true
+		out.f_project = if s.screen == "prs" and s.prs_ui.picking then true else nil
 	elseif s.screen == "search" then
 		out.f_query = true
 	end
@@ -183,6 +184,7 @@ Panel = {
 				f_filter = { text = "" },
 				f_query = { text = "" },
 				f_ask = { text = "" },
+				f_project = { text = "" },
 			},
 			form = nil,
 			validate = validate,
@@ -270,7 +272,13 @@ Panel = {
 		local opts = { leaves = {} }
 		if state.queries[s.screen] ~= nil then
 			local what = { home = "workspaces", worksets = "worksets", prs = "pull requests", wis = "work items", mirrors = "mirrors" }
-			opts.filter = input(state, "f_filter", "Filter " .. what[s.screen], "Search collection", "search")
+			local hint = if s.screen ~= "prs" then "Filter " .. what[s.screen]
+				elseif s.prs_ui.project then "Find in this project" else "Title, repo, person or number"
+			opts.filter = input(state, "f_filter", hint, "Search collection", "search")
+			if s.screen == "prs" and s.prs_ui.picking then
+				s.prs_pick = field(state, "f_project")
+				opts.projects = input(state, "f_project", "Find a project or repo", "Find a project or repo", "search")
+			end
 		elseif s.screen == "search" then
 			opts.query = input(state, "f_query", "Search code, then Enter", "Search mirror contents", "search")
 		end
@@ -477,7 +485,13 @@ Panel = {
 			if act == "create" or act == "add" or act == "workset.new" or act == "workset.edit" or act == "workset.create" then
 				reset_form(state)
 			end
+			if act == "prs.clear" then set_field(state, "f_filter", "") end
 			Store.dispatch(s, cx, act, value)
+			if act == "prs.picker" and s.prs_ui.picking then
+				set_field(state, "f_project", "")
+				Forms.focus(state, "f_project")
+				cx:render()
+			end
 		end
 		settle(state, screen, ask)
 	end,

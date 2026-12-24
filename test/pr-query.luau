@@ -56,6 +56,12 @@ check(#calls == 1 and s.pr_query.scope == "all", "Busy query is rejected without
 if #calls == 1 then
 	calls[1].done({ ok = true, value = { { id = 2, title = "Other author" } } }, nil)
 	check(s.prs and s.prs[1].id == 2, "Committed query results become the visible collection")
+	check(#calls == 2 and calls[2].input.scope == "mine" and not calls[2].input.live and s.busy.pull_requests == nil, "The other scope is then read beside it, from the cache and without a progress line")
+	calls[2].done({ ok = true, value = { { id = 1, title = "Mine" } } }, nil)
+	Store.dispatch(s, nil, "prs.scope", "me")
+	check(#calls == 2 and s.prs[1].id == 1, "Changing scope shows the list already read")
+	Store.dispatch(s, nil, "prs.scope", "all")
+	check(#calls == 2 and s.prs[1].id == 2, "And back again")
 	local View = Shim.load(base .. "/view.luau")
 	local tree = View.render(s, {})
 	-- The scope choice that is on, as its action.
@@ -75,19 +81,22 @@ end
 Store.dispatch(s, nil, "prs.filters", nil)
 check(s.modal == "prsfilters", "Filter action opens the PR query modal")
 Store.dispatch(s, nil, "prs.query", { scope = "all", status = "completed", provider = "github", project = "alpha", repo = "org/repo" })
-check(#calls == 2 and s.prs == nil and s.pr_query.provider == "github", "New query is committed and clears old results before loading")
-if #calls == 2 then
-	check(calls[2].input.status == "completed" and calls[2].input.repo == "org/repo" and calls[2].input.project == "alpha", "Committed filters reach the store port")
-	calls[2].done({ ok = true, value = { { id = 3, status = "completed" } } }, nil)
+check(#calls == 3 and s.prs == nil and s.pr_query.provider == "github", "New query is committed and clears old results before loading")
+if #calls == 3 then
+	check(calls[3].input.status == "completed" and calls[3].input.repo == "org/repo" and calls[3].input.project == "alpha", "Committed filters reach the store port")
+	calls[3].done({ ok = true, value = { { id = 3, status = "completed" } } }, nil)
+	check(#calls == 4 and calls[4].input.scope == "mine" and calls[4].input.status == "completed", "The other scope follows the same filters")
 	check(s.prs and s.prs[1].id == 3 and s.modal == nil, "Only new query results are visible and submit closes the modal")
 end
 Store.dispatch(s, nil, "prs.query", { scope = "all", status = "open", label = "needs-review", ws = "feature" })
 check(s.pr_query.status == "completed" and s.prs and s.prs[1].id == 3, "Invalid label/workspace combination is rejected")
 Store.dispatch(s, nil, "prs.query", { scope = "all", status = "open", label = "needs-review" })
-check(#calls == 3 and s.prs == nil, "Valid label query clears old cached results")
-if #calls == 3 then
+check(#calls == 5 and s.prs == nil, "Valid label query clears old cached results")
+if #calls == 5 then
+	calls[4].done({ ok = true, value = { { id = 9 } } }, nil)
+	check(s.prs_lists.mine == nil, "A quiet answer to an older query is dropped")
 	s.active_root = "C:/other"
-	calls[3].done({ ok = true, value = { { id = 4 } } }, nil)
+	calls[5].done({ ok = true, value = { { id = 4 } } }, nil)
 	check(s.prs == nil and s.pr_query.label == "needs-review", "Late response after root change is not relabeled")
 end
 assert(failures == 0, tostring(failures) .. " PR query contracts failed")

@@ -98,6 +98,8 @@ local function box(kind: string)
 		local node = place(parent, index, p, "div", {
 			class = kind .. (if p.class then " " .. p.class else ""), ["data-role"] = p.role, title = p.title,
 			role = if action then "button" else nil, tabindex = if action then "0" else nil,
+			["aria-pressed"] = if p.pressed ~= nil then tostring(p.pressed) else nil,
+			["aria-expanded"] = if p.expanded ~= nil then tostring(p.expanded) else nil,
 			on = if action then press(click(action)) else nil, keys = if action then ENTER else nil,
 		})
 		children(node, c)
@@ -166,6 +168,17 @@ function KIND.menu(parent, index, p, c)
 	up[list.key] = key
 	clickable[list.key] = true
 	children(list, c)
+end
+
+-- What a node holds open below itself, for as long as the host says so. Escape and a press outside ask the host to close it.
+function KIND.popover(parent, index, p, c)
+	local node = place(parent, index, p, "div", {
+		class = "popover", role = "dialog", ["aria-label"] = p.title, layer = { tier = "popover" },
+		anchor = { target = parent.key, side = "below", gap = 0, margin = 8, sizing = "fit" },
+		on = { dismiss = function(ui) ui.send("panel", "action", p.actions.close) end },
+	})
+	clickable[node.key] = true -- a press between its rows stays inside
+	children(node, c)
 end
 
 function KIND.sep(parent, index)

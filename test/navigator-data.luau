@@ -469,12 +469,12 @@ end)
 test("pages are per collection and positive", function()
 	local dev = new_dev()
 	local s = in_root(dev, "/a")
-	assert(s.pages.home == 1 and s.pages.mirrors == 1 and s.pages.prs == 1 and s.pages.wis == 1, "every collection starts on page one")
-	Store.dispatch(s, nil, "page", "prs:3")
+	assert(s.pages.home == 1 and s.pages.mirrors == 1 and s.pages.wis == 1, "every collection starts on page one")
+	Store.dispatch(s, nil, "page", "wis:3")
 	Store.dispatch(s, nil, "page", "mirrors:0")
 	Store.dispatch(s, nil, "page", "bogus:2")
 	Store.dispatch(s, nil, "page", "home:x")
-	assert(s.pages.prs == 3 and s.pages.mirrors == 1 and s.pages.home == 1 and s.pages.bogus == nil, "only a positive page of a known collection applies")
+	assert(s.pages.wis == 3 and s.pages.mirrors == 1 and s.pages.home == 1 and s.pages.bogus == nil, "only a positive page of a known collection applies")
 end)
 
 test("configured mise selection fills a missing PATH without overriding explicit executables", function()
@@ -529,8 +529,8 @@ test("cached and live PR reads preserve the complete searchable collection", fun
 		assert(r.ok and #r.value == 80 and r.value[80].id == 80, "Both CLI response shapes must retain PRs beyond the first 50")
 		local s = in_root(new_dev(), "/a")
 		s.prs, s.filter = r.value, "Review 80"
-		local matches = Shim.load(base .. "/view.luau").filtered(s, "prs")
-		assert(#matches == 1 and matches[1].id == 80, "A PR beyond the first page must remain searchable after adaptation")
+		local matches = Shim.load(base .. "/view.luau").pulls.rows(s, "me")
+		assert(#matches == 1 and matches[1].num == "80", "A PR beyond the first page must remain searchable after adaptation")
 	end
 end)
 
@@ -548,6 +548,7 @@ test("partial PR provider failures retain readable PRs and expose a redacted war
 	Store.load_prs(s, nil, true)
 	assert(s.prs[1].id == 81 and s.prs_warning == r.warning, "The inspected collection must retain both successful PRs and the partial-read warning")
 	s.screen = "prs"
+	s.prs_ui.unfolded.warning = true -- its Details
 	local text = {}
 	local function collect(node)
 		if type(node) ~= "table" then return end

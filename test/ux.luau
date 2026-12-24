@@ -104,6 +104,7 @@ assert(next(tree.scrolled) == nil, "Toolbar and filter must not scroll with the 
 print("fixed chrome passed")
 
 local prs = new_state()
+local function found(state) return View.pulls.rows(state, "me") end
 prs.screen = "prs"
 prs.prs = {}
 for i = 1, 70 do
@@ -111,9 +112,9 @@ for i = 1, 70 do
 end
 prs.prs[66].author = "Zeferino"
 prs.filter = "zeferino"
-assert(#View.filtered(prs, "prs") == 1 and View.filtered(prs, "prs")[1].id == 66, "PR search must reach the full inventory by author")
+assert(#found(prs) == 1 and found(prs)[1].num == "66", "PR search must reach the full inventory by author")
 prs.filter = "feature/x68"
-assert(#View.filtered(prs, "prs") == 1 and View.filtered(prs, "prs")[1].id == 68, "PR search must match source branches")
+assert(#found(prs) == 1 and found(prs)[1].num == "68", "PR search must match source branches")
 local mirrors = new_state()
 mirrors.mirrors = {}
 for i = 1, 60 do mirrors.mirrors[i] = { name = "m" .. i, branch = "main", path = "/mirrors/library-" .. i, isClean = true } end

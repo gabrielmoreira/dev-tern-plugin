@@ -17,6 +17,9 @@ workspaces without leaving your terminal.
   ones open in this window first. In `dev: Settings` the click can open dev instead.
 - **Workspace switcher.** `dev: Workspaces` lists workspaces from all registered roots and focuses
   the tab where one is already open instead of opening a duplicate.
+- **Pull requests.** What waits for you comes first, then your own and the ones opened on your repos. Follow
+  projects to keep an eye on them, or browse every open pull request by project or over time. Needs `dev`
+  6.2.0 or later to tell your reviews from your own.
 - **Guided actions.** Create workspaces, search mirrors, check remotes and review pull requests
   through forms, all backed by `dev`.
 

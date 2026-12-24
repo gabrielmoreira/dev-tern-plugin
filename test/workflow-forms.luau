@@ -138,7 +138,7 @@ action("prs.scope", "all")
 action("prs.status", "completed")
 assert(#pr_reads == old_reads, "Typing and choosing filters never reads PRs")
 action("submit")
-local applied = pr_reads[#pr_reads]
+local applied = pr_reads[old_reads + 1]
 assert(applied.scope == "all" and applied.status == "completed" and applied.repo == "repo-42" and applied.provider == "ado" and applied.project == "project-7" and applied.ws == "forms-workspace", "Apply sends the exact typed PR query")
 action("prs.live")
 assert(state.store.busy.pull_requests and held_pr ~= nil, "Precondition: the live PR read is in flight")

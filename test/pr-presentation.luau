@@ -57,13 +57,16 @@ for _, key in rendered.keys do
 	end
 end
 assert(seen["pr::ado:North:api:42"] and seen["pr::ado:South:api:42"] and seen["pr:org-b:ado:North:docs:42"], "Row identity includes tenant, provider, project, repository, and PR ID")
-assert(rendered.actions["pr=https://example.test/42"] and rendered.actions["pr.checkout=https://example.test/42"], "PR rows retain detail and checkout actions")
+assert(rendered.actions["prs.open=:ado:North:api:42"], "A row opens in place")
+s.prs_ui.open = ":ado:North:api:42"
+local opened = inspect((View.render(s, {})))
+assert(opened.actions["url=https://example.test/42"] and opened.actions["pr.checkout=https://example.test/42"], "An open row has the browser and checkout actions")
 
 local filtered = state()
 filtered.prs = s.prs
 filtered.filter = "feature"
 local filtered_tree = inspect((View.render(filtered, {})))
-assert(filtered_tree.actions["pr=https://example.test/42"] and filtered_tree.actions["pr.checkout=https://example.test/42"], "Text-filtered results retain existing actions")
+assert(filtered_tree.actions["prs.open=:ado:North:api:42"] and not filtered_tree.actions["prs.open=:ado:South:api:42"], "Text keeps the rows that hold it, with their action")
 assert(string.find(table.concat(filtered_tree.text, "\n"), "Created 1h", 1, true), "Text-filtered results retain timestamp presentation")
 
 local utc = os.date("!%Y-%m-%dT%H:%M:%S", now - 3605)

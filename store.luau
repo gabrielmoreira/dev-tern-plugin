@@ -28,10 +28,24 @@ local snapshot
 local fail
 local STATUS_GAP_MS = 60
 local FILE_PAGE = 100 -- entries per page of a directory; the dev port pages with the same size
+local PR_STEP = 40 -- pull requests a timeline shows at first, and adds each time
 local INSPECT_MAX_AGE = 30 -- seconds a selected workspace's status stays fresh when it is clicked again
 
 local function fresh_pages()
-	return { home = 1, mirrors = 1, prs = 1, wis = 1, worksets = 1 }
+	return { home = 1, mirrors = 1, wis = 1, worksets = 1 }
+end
+
+-- What the pull requests screen shows of its two lists. Projects are named by the keys pulls.luau gives them.
+local function fresh_prs_ui()
+	return {
+		scope = "me", -- me | follow | all
+		by = if tern.kv.get("prs_by") == "when" then "when" else "todo", -- whose turn or project, or newest first
+		picked = {}, picking = false, top = {}, -- the projects chosen; the ones chosen when their list was opened
+		project = nil, -- the project on its own page
+		open = nil, -- the pull request that is open in place
+		follow = nil, -- [project] = true; nil until it is read, or worked out from my own pull requests
+		later = {}, shut = { ["Gone quiet"] = true, Later = true }, unfolded = {}, limit = PR_STEP,
+	}
 end
 
 export type Env = {
@@ -65,9 +79,12 @@ function Store.new(env: Env)
 		mirrors_stale = false,
 		mirrors_error = nil,
 		pr_query = { scope = "mine", status = "open" }, -- committed, root-scoped provider query
+		prs_ui = fresh_prs_ui(),
+		prs_lists = {}, -- [mine | all] = { items, warning }: the answers to the query for both scopes
+		prs_beside = nil, -- identity of the quiet read of the scope that is not on screen
 		prs_request = nil,
 		prs_seq = 0,
-		prs = nil,
+		prs = nil, -- the list of the query's own scope
 		status = {}, -- [workspace] = { data?, error?, loading }
 		folders = {}, -- folders outside the tracked mounts
 		worksets = nil,
@@ -407,7 +424,8 @@ local function clear_root(s)
 	s.prs, s.prs_error, s.prs_warning, s.wis, s.pr, s.wi, s.search, s.ask = nil, nil, nil, nil, nil, nil, nil, nil
 	s.pr_query = { scope = "mine", status = "open" }
 	s.prs_seq += 1
-	s.prs_request = nil
+	s.prs_request, s.prs_beside = nil, nil
+	s.prs_ui, s.prs_lists, s.prs_model = fresh_prs_ui(), {}, nil
 	s.worksets, s.labels, s.catalog = nil, nil, nil
 	s.worksets_error, s.labels_error, s.catalog_error = nil, nil, nil
 	s.workset_detail, s.workset_draft = nil, nil
@@ -1100,6 +1118,34 @@ local function clean_query(value): { [string]: any }?
 	return query
 end
 
+-- Puts the list of the query's scope on screen.
+local function show_prs(s)
+	local list = s.prs_lists[s.pr_query.scope]
+	s.prs, s.prs_warning = list and list.items, list and list.warning
+end
+
+-- Reads the scope that is not on screen from the cache, for its count and so that changing scope takes no time. It has no
+-- progress and no error of its own: opening a scope that could not be read reads it again, out loud.
+local function load_prs_beside(s, cx, again: boolean?)
+	local scope = if s.pr_query.scope == "mine" then "all" else "mine"
+	if (s.prs_lists[scope] and not again) or s.prs_beside then return end
+	local query = snapshot(s.pr_query)
+	query.scope = scope
+	local input = rooted(s, query)
+	input.live = false
+	local token, ctx, seq = {}, context(s), s.prs_seq
+	s.prs_beside = token
+	local ok = pcall(s.dev.pull_requests, input, function(r, c)
+		if s.prs_beside ~= token then return end
+		s.prs_beside = nil
+		if not r.ok or s.prs_seq ~= seq or not current(s, ctx) then return end
+		s.prs_lists[scope] = { items = r.value, warning = r.warning }
+		if s.pr_query.scope == scope then show_prs(s) end
+		redraw(s, c or cx)
+	end)
+	if not ok then s.prs_beside = nil end
+end
+
 function Store.load_prs(s, cx, live: boolean, query)
 	if s.busy.pull_requests then return false end
 	local committed = clean_query(query or s.pr_query) or { scope = "mine", status = "open" }
@@ -1117,14 +1163,16 @@ function Store.load_prs(s, cx, live: boolean, query)
 		if s.prs_request ~= token or s.prs_seq ~= seq or not current(s, ctx) then return end
 		s.prs_request = nil
 		if r.ok then
-			s.prs, s.prs_warning = r.value, r.warning
+			s.prs_lists[committed.scope] = { items = r.value, warning = r.warning }
 			s.prs_error = nil
+			show_prs(s)
 		else
 			-- This is still the committed query; retain its last answer on a failed refresh.
 			s.prs_error = r.error
 			fail(s, "pull_requests", input, "List pull requests", r.error)
 		end
 		redraw(s, c or cx)
+		if r.ok then load_prs_beside(s, c or cx, live) end
 	end
 	local ok, err = pcall(s.dev.pull_requests, input, done)
 	if not ok then done({ ok = false, error = { code = "PLUGIN", message = tostring(err), details = {} } }, nil) end
@@ -1136,12 +1184,73 @@ local function commit_pr_query(s, cx, value): boolean
 	if not query or s.busy.pull_requests then return false end
 	s.pr_query = snapshot(query)
 	s.prs_seq += 1
-	s.prs_request = nil
-	s.prs, s.prs_error, s.prs_warning = nil, nil, nil
+	s.prs_request, s.prs_beside = nil, nil
+	s.prs, s.prs_error, s.prs_warning, s.prs_lists = nil, nil, nil, {}
+	local u = s.prs_ui
+	if query.scope == "mine" then u.scope = "me" elseif u.scope == "me" then u.scope = "all" end
+	u.limit = PR_STEP
 	close_modal(s)
 	Store.load_prs(s, cx, false, s.pr_query)
 	return true
 end
+
+local PR_SCOPES = { me = "mine", mine = "mine", follow = "all", all = "all" }
+
+-- Whose pull requests are on screen. Both lists are normally on hand already; one that is not is read.
+local function scope_prs(s, cx, name: string)
+	local u = s.prs_ui
+	u.scope = if name == "mine" then "me" else name
+	u.open, u.picking, u.project, u.limit = nil, false, nil, PR_STEP
+	if s.pr_query.scope == PR_SCOPES[name] then return end
+	s.pr_query.scope = PR_SCOPES[name]
+	s.prs_error = nil
+	show_prs(s)
+	if s.prs == nil then Store.load_prs(s, cx, false) end
+end
+
+local function follow_key(s): string
+	return "prs_follow:" .. Store.norm(s.active_root)
+end
+
+local function toggle(set, key: string)
+	set[key] = if set[key] then nil else true
+end
+
+-- Clicks that only change what the screen shows.
+local PRS = {}
+PRS["prs.by"] = function(s, value)
+	s.prs_ui.by = if value == "when" then "when" else "todo"
+	s.prs_ui.limit = PR_STEP
+	tern.kv.set("prs_by", s.prs_ui.by)
+end
+PRS["prs.open"] = function(s, value) s.prs_ui.open = if s.prs_ui.open == value then nil else value end
+PRS["prs.fold"] = function(s, value) toggle(s.prs_ui.shut, value) end
+PRS["prs.unfold"] = function(s, value) toggle(s.prs_ui.unfolded, value) end
+PRS["prs.more"] = function(s) s.prs_ui.limit += PR_STEP end
+PRS["prs.project"] = function(s, value) s.prs_ui.project, s.prs_ui.open = value, nil end
+PRS["prs.later"] = function(s, value)
+	toggle(s.prs_ui.later, value)
+	s.prs_ui.open = nil
+end
+PRS["prs.follow"] = function(s, value)
+	local follow = s.prs_ui.follow or {}
+	s.prs_ui.follow = follow
+	toggle(follow, value)
+	local keys = {}
+	for key in follow do table.insert(keys, key) end
+	table.sort(keys)
+	tern.kv.set(follow_key(s), keys)
+end
+PRS["prs.picker"] = function(s, value)
+	s.prs_ui.picking = value == "open"
+	s.prs_ui.top = table.clone(s.prs_ui.picked)
+end
+PRS["prs.pick"] = function(s, value)
+	toggle(s.prs_ui.picked, value)
+	s.prs_ui.limit = PR_STEP
+end
+PRS["prs.pick.clear"] = function(s) s.prs_ui.picked = {} end
+PRS["prs.clear"] = PRS["prs.pick.clear"] -- the host clears the text, which is its own
 
 -- Cached, root-scoped sources. A failed refresh keeps the last successful collection visible.
 function Store.load_sources(s, cx)
@@ -1810,7 +1919,9 @@ function Store.dispatch(s, cx, act: string, value: any)
 		Store.refresh(s, cx, true)
 		return
 	elseif act == "home" or act == "back" then
-		if act == "back" and s.screen == "pr" then
+		if act == "back" and s.screen == "prs" and (s.prs_ui.picking or s.prs_ui.project) then
+			if s.prs_ui.picking then s.prs_ui.picking = false else s.prs_ui.project, s.prs_ui.open = nil, nil end
+		elseif act == "back" and s.screen == "pr" then
 			show(s, "prs")
 		elseif act == "back" and s.screen == "wi" then
 			show(s, "wis")
@@ -1825,20 +1936,26 @@ function Store.dispatch(s, cx, act: string, value: any)
 	elseif act == "mirrors" or act == "roots" then
 		show(s, act)
 	elseif act == "prs" then
+		-- Pressed again from inside a project, it goes back to the lists.
+		if s.screen == "prs" then s.prs_ui.project = nil end
 		show(s, "prs")
-		if s.prs == nil then
-			Store.load_prs(s, cx, false)
+		s.prs_ui.picking = false
+		local saved = tern.kv.get(follow_key(s))
+		if not s.prs_ui.follow and type(saved) == "table" then
+			s.prs_ui.follow = {}
+			for _, key in saved do s.prs_ui.follow[key] = true end
 		end
+		if s.prs == nil then Store.load_prs(s, cx, false) end
 	elseif act == "prs.filters" then
 		open_modal(s, "prsfilters")
 	elseif act == "prs.query" then
 		commit_pr_query(s, cx, value)
-	elseif act == "prs.scope" and (value == "mine" or value == "all") then
-		local query = snapshot(s.pr_query)
-		query.scope = value
-		commit_pr_query(s, cx, query)
+	elseif act == "prs.scope" and PR_SCOPES[value] then
+		scope_prs(s, cx, value)
+	elseif PRS[act] then
+		PRS[act](s, value)
 	elseif act == "prs.filters.reset" then
-		commit_pr_query(s, cx, { scope = "mine", status = "open" })
+		commit_pr_query(s, cx, { scope = s.pr_query.scope, status = "open" })
 	elseif act == "prs.live" then
 		Store.load_prs(s, cx, true)
 		return

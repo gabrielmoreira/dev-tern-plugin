@@ -165,8 +165,9 @@ end
 local function banners(s): { any }
 	local out = {}
 	local busy = {}
-	for _, label in s.busy do
-		table.insert(busy, label)
+	for op, label in s.busy do
+		-- The pull requests screen says so on its own fetch button, so the list does not jump.
+		if not (op == "pull_requests" and s.screen == "prs") then table.insert(busy, label) end
 	end
 	table.sort(busy)
 	for i, label in busy do
@@ -238,12 +239,12 @@ local function rail(s)
 	for _, entry in Store.presence_map(s) do waiting += entry.attention end
 	local kids = {}
 	for _, item in NAV do
-		local count = if item[2] == "home" then waiting elseif item[2] == "prs" and s.prs then #s.prs else 0
+		local count = if item[2] == "home" then waiting elseif item[2] == "prs" then View.pulls.waiting(s) or 0 else 0
 		local note = if count == 0 then "" elseif item[2] == "home"
-			then "\n" .. plural(count, "agent needs you", "agents need you") else "\n" .. tostring(count) .. " loaded"
+			then "\n" .. plural(count, "agent needs you", "agents need you") else "\n" .. tostring(count) .. " waiting for your review"
 		table.insert(kids, button("", item[2], {
 			icon = item[3], variant = "quiet", on = top == item[2], title = item[1] .. note, key = "nav-" .. item[2],
-			tone = if item[2] == "home" then "warning" else nil,
+			tone = "warning",
 			count = if count == 0 then nil elseif count > 99 then "99+" else count,
 		}))
 	end
@@ -253,6 +254,12 @@ local function rail(s)
 end
 
 local function reload_button(s)
+	if s.screen == "prs" then
+		return button("", "prs.live", {
+			icon = "refresh", variant = "quiet", key = "reload", busy = s.busy.pull_requests ~= nil,
+			title = if s.busy.pull_requests then s.busy.pull_requests else "Fetch pull requests from the providers now",
+		})
+	end
 	local worksets = s.screen == "worksets"
 	return button("", if worksets then "worksets.refresh" else "refresh", {
 		icon = "refresh", variant = "quiet", key = "reload",
@@ -272,6 +279,16 @@ local function header(s)
 	local new = if s.screen == "worksets" then { "workset.new", "New workset" }
 		elseif s.screen == "mirrors" then { "mirror.add", "Add a mirror (dev mirror add)" }
 		else { "create", "New workspace" }
+	local prs = s.screen == "prs"
+	local more = {
+		button("Sync providers", "sync.data", {
+			icon = "download", variant = "quiet", key = "sync",
+			title = "dev sync data: repository lists, pull requests and work items",
+		}),
+		button("Search code", "search", { icon = "search", variant = "quiet", title = "Search the code in your mirrors (dev qmd search)" }),
+		button("Choose dev root", "roots", { icon = "database", variant = "quiet" }),
+	}
+	if prs then table.insert(more, 1, button("Filters", "prs.filters", { icon = "filter", variant = "quiet", title = "Closed ones, one repository, provider, workspace or label" })) end
 	return with(ui.row({
 		with(ui.text(ui.span(title)), { role = role("screen") }),
 		with(ui.row({
@@ -280,16 +297,9 @@ local function header(s)
 				title = "dev root: " .. tostring(s.active_root or "?")
 					.. (if is_default then " (default)" elseif entry then " (not the default)" else "") .. "\nClick to choose another root",
 			}),
-			ui.node("menu", { key = "tools", icon = "more", title = "More" }, {
-				button("Sync providers", "sync.data", {
-					icon = "download", variant = "quiet", key = "sync",
-					title = "dev sync data: repository lists, pull requests and work items",
-				}),
-				button("Search code", "search", { icon = "search", variant = "quiet", title = "Search the code in your mirrors (dev qmd search)" }),
-				button("Choose dev root", "roots", { icon = "database", variant = "quiet" }),
-			}),
+			ui.node("menu", { key = "tools", icon = "more", title = "More" }, more),
 			reload_button(s),
-			button("", new[1], { icon = "plus", variant = "default", title = new[2], key = "new" }),
+			if prs then nil else button("", new[1], { icon = "plus", variant = "default", title = new[2], key = "new" }),
 		}), { role = role("tools") }),
 	}), { role = role("header"), key = "header" })
 end
@@ -388,14 +398,6 @@ local function workspace_text(s, w): string
 	end
 	for _, f in (s.folders[w.name] or {}) do
 		table.insert(out, lower(f.name))
-	end
-	return table.concat(out, "\n")
-end
-
-local function pr_text(pr): string
-	local out = {}
-	for _, v in { pr.title, pr.id, pr.repository, pr.project, pr.author, pr.sourceBranch, pr.targetBranch, pr.status } do
-		table.insert(out, lower(v))
 	end
 	return table.concat(out, "\n")
 end
@@ -632,7 +634,7 @@ function View.workspace_headings(sorted, seen, date, sort: string?, moments: boo
 	return out
 end
 
--- Every loaded item of `collection` ("home" workspaces, "mirrors", "prs", "wis") whose metadata contains every
+-- Every loaded item of `collection` ("home" workspaces, "mirrors", "wis") whose metadata contains every
 -- word of `s.filter`, then the headings and dates of its items when it has them. Pure: runs over the whole inventory,
 -- before and independent of presentation paging.
 function View.filtered(s, collection: string): ({ any }, { [any]: string }?, { [any]: number }?)
@@ -658,8 +660,6 @@ function View.filtered(s, collection: string): ({ any }, { [any]: string }?, { [
 			return by_name(a, b)
 		end)
 		text = mirror_text
-	elseif collection == "prs" then
-		source, text = table.clone(s.prs or {}), pr_text
 	elseif collection == "wis" then
 		source, text = table.clone(s.wis or {}), wi_text
 	else
@@ -1629,90 +1629,6 @@ local function pr_branches(source: string, target: string)
 	}), { role = role("pr-branches"), key = "branches", title = source .. " → " .. target })
 end
 
-local function pr_row(pr, index: number)
-	local source, target = tostring(pr.sourceBranch or "?"), tostring(pr.targetBranch or "?")
-	local id = "#" .. tostring(pr.id or "?")
-	local where = id .. "  " .. tostring(pr.repository or "?")
-	if type(pr.author) == "string" and pr.author ~= "" then where ..= ", " .. pr.author end
-	local tip = { id .. " " .. tostring(pr.title or ""), source .. " → " .. target }
-	for _, field in { { "Created", pr.createdAt }, { "Updated", pr.updatedAt } } do
-		local relative = age(field[2])
-		if relative then table.insert(tip, field[1] .. " " .. relative .. " ago: " .. field[2]) end
-	end
-	local updated = age(pr.updatedAt)
-	local url = if type(pr.url) == "string" then pr.url else nil
-	if url then table.insert(tip, "Click for details") end
-	return item({
-		key = "pr:" .. tostring(pr.tenant or pr.organization or "") .. ":" .. tostring(pr.provider or "") .. ":" .. tostring(pr.project or "") .. ":" .. tostring(pr.repository or "") .. ":" .. tostring(pr.id or index),
-		role = "pr", title = ui.span(bounded(pr.title, 200), "strong"), state = if pr.isDraft then ui.span("Draft", "muted") else nil,
-		lines = {
-			sub(ui.span(where, "muted"), if updated then "Updated " .. updated else "Updated not reported"),
-			pr_branches(source, target),
-		},
-		tip = table.concat(tip, "\n"), open = if url then act("pr", url) else nil,
-		tools = if url then {
-			button("", act("pr.checkout", url), { icon = "branch", variant = "quiet", title = "Check out as workspace" }),
-			button("", act("url", url), { icon = "open", variant = "quiet", title = "Open in the browser" }),
-		} else nil,
-	})
-end
-
-local function prs(s)
-	local p = View.page(s, "prs")
-	local query = s.pr_query or {}
-	local busy = if s.busy.pull_requests ~= nil then "Pull requests are loading" else nil
-	local all = query.scope == "all"
-	local count = if not s.prs then nil elseif p.total ~= p.of then string.format("%d of %d", p.total, p.of) else p.of
-	local kids = {
-		with(ui.row({
-			with(ui.row({
-				button("Mine", "prs.scope=mine", { variant = "seg", on = not all, count = if all then nil else count, title = "Pull requests associated with me", disabled = busy }),
-				button("All", "prs.scope=all", { variant = "seg", on = all, count = if all then count else nil, title = "Every pull request dev knows", disabled = busy }),
-			}), { class = "segments" }),
-			with(ui.row({
-				button("", "prs.filters", { icon = "filter", variant = "quiet", title = "Filters", disabled = busy }),
-				button("Fetch live", "prs.live", {
-					icon = "cloud", variant = "quiet", disabled = busy,
-					title = "This list is what dev cached. Fetch pull requests from the providers now (network)",
-				}),
-			}), { role = role("tools") }),
-		}), { role = role("section"), key = "pr-controls" }),
-	}
-	local chips = pr_chips({
-		status = query.status or "open", repo = query.repo, provider = query.provider, project = query.project, ws = query.ws, label = query.label,
-	})
-	if chips then table.insert(kids, chips) end
-	if s.prs_error then
-		table.insert(kids, error_card("Could not read pull requests", s.prs_error, "prs-error"))
-		if s.prs then table.insert(kids, hint("Showing the last successful pull request list, not current observations.")) end
-	end
-	if s.prs_warning then
-		table.insert(kids, error_card("Incomplete pull request list", s.prs_warning, "prs-warning"))
-		table.insert(kids, hint("Showing pull requests from the providers that responded."))
-	end
-	if not s.prs then
-		if not s.prs_error and not s.busy.pull_requests then table.insert(kids, ui.progress(nil, "Reading the cache…")) end
-		return kids
-	end
-	if #s.prs == 0 then
-		table.insert(kids, empty("merge", "No pull requests", if chips then "Nothing in dev's cache matches these filters."
-			else "Nothing in dev's cache. Fetch live asks the providers."))
-		return kids
-	end
-	if #p.rows == 0 then
-		table.insert(kids, empty("search", "No matching pull requests", "The filter only looks at the " .. tostring(p.of) .. " loaded here."))
-		return kids
-	end
-	local index = 0
-	table.insert(kids, list("pr-list", p.rows, nil, function(pr)
-		index += 1
-		return pr_row(pr, index)
-	end))
-	local pg = pager("prs", p)
-	if pg then table.insert(kids, pg) end
-	return kids
-end
-
 local function roots(s)
 	local kids = { hint("Only this plugin reads another root: it does not run dev use. Picking the default root goes back to following dev.") }
 	if s.roots_error then
@@ -1957,6 +1873,7 @@ local function ask_card(s, field)
 	}), { key = "ask", role = role("form") })
 end
 
+-- `opts.projects`: the field that finds a project while the project list of the pull requests is open.
 -- `opts.filter`: the native collection input (home, mirrors, prs, wis), a direct child of the root; `opts.query`:
 -- the mirror search field; `opts.ask`: the field of `s.ask`. The header, filter and alerts stay fixed; only
 -- `devcli.body` scrolls. New, Add and Settings are not rendered here: the host layers them as overlays.
@@ -1967,7 +1884,8 @@ function View.render(s, opts): any
 	if screen == "mirror" and not (browsed_mirror(s) or {}).name and s.browse and s.browse.root then
 		title = (s.browse and s.browse.name) or string.match(tostring(s.browse.root), "[^/\\]+$") or "Mirror"
 	end
-	local kids = { if title then crumb(s, tostring(title), if screen == "ws" then workspace_menu(s) else nil) else header(s) }
+	local page = screen == "prs" and View.pulls.header(s)
+	local kids = { if page then page elseif title then crumb(s, tostring(title), if screen == "ws" then workspace_menu(s) else nil) else header(s) }
 	if COLLECTION[screen] and opts.filter then
 		table.insert(kids, opts.filter)
 	elseif screen == "search" and opts.query then
@@ -1975,6 +1893,10 @@ function View.render(s, opts): any
 	end
 	if screen == "ws" then
 		for _, n in workspace_chrome(s) do
+			table.insert(kids, n)
+		end
+	elseif screen == "prs" then
+		for _, n in View.pulls.bar(s, opts.projects) do
 			table.insert(kids, n)
 		end
 	end
@@ -1999,7 +1921,7 @@ function View.render(s, opts): any
 	elseif screen == "mirrors" then
 		body = mirrors(s)
 	elseif screen == "prs" then
-		body = prs(s)
+		body = { with(ui.col(View.pulls.body(s)), { role = role("list"), key = "pulls" }) }
 	elseif screen == "pr" then
 		body = pr_detail(s)
 	elseif screen == "wis" then
@@ -2014,7 +1936,7 @@ function View.render(s, opts): any
 		body = home(s)
 	end
 	-- Each screen is its own scroller, so opening one never starts halfway down.
-	table.insert(kids, with(ui.col(body), { role = role("body"), key = "body:" .. screen .. ":" .. tostring(title or "") }))
+	table.insert(kids, with(ui.col(body), { role = role("body"), key = "body:" .. screen .. ":" .. (if screen == "prs" then View.pulls.place(s) else tostring(title or "")) }))
 	return with(ui.row({ rail(s), with(ui.col(kids), { role = role("main"), key = "main" }) }), { role = role("root"), key = "root" })
 end
 
@@ -2031,5 +1953,11 @@ View.role = role
 View.card = card
 View.error_body = error_body
 View.error_card = error_card
+View.age = age
+View.timestamp = timestamp
+View.plain = plain
+View.pr_branches = pr_branches
+View.pr_chips = pr_chips
+View.pulls = require("./pulls")(View)
 
 return View
