@@ -182,7 +182,7 @@ local function update_widget_preview(focused)
 		local agent = entry and entry.agent
 		attention += if entry then entry.attention else 0
 		local target = w
-		if agent then
+		if agent and agent.state ~= "idle" then
 			target = table.clone(w)
 			target.agent_pane = agent.pane
 			target.row_id = w.row_id .. "-" .. tostring(agent.pane)
@@ -224,7 +224,7 @@ local function update_widget_preview(focused)
 		table.insert(card, {
 			id = w.row_id, label = if status then View.bounded(name, 199) else nil,
 			text = status or View.bounded(name, 199),
-			tone = if item.agent then (if item.agent.state == "working" then "accent" elseif item.agent.state == "done" then "ok" else "warn")
+			tone = if item.agent then (if item.agent.state == "working" then "accent" elseif item.agent.state == "idle" then "muted" elseif item.agent.state == "done" then "ok" else "warn")
 				elseif item.current then "accent" elseif item.observed then "ok" else nil,
 			actions = {
 				if item.observed then { id = "go", label = "Go to" } else { id = "open", label = "Open" },
@@ -374,7 +374,21 @@ end
 -- root-independent metadata to each navigator, without a dev CLI read or an all-window absence claim.
 local presence_targets, presence_sent = {}, {}
 local preview_presence_payload
-local function publish_presence(cx, force: boolean?)
+local publish_presence
+
+-- Agent memory, only while a panel or the popup can show it. The figure is a hint, so an old sample is fine.
+local MEMORY_MS = 30 * 1000
+local memory_read: number? = nil
+local function sample_memory(cx)
+	if not cx.procs or (not popup and next(presence_targets) == nil) then return end
+	if memory_read and tern.now() - memory_read < MEMORY_MS then return end
+	memory_read = tern.now()
+	WorkspaceSessions.measure(cx, function(changed, here)
+		if changed then publish_presence(here) end
+	end)
+end
+
+publish_presence = function(cx, force: boolean?)
 	local observation = WorkspaceSessions.observe(cx)
 	Store.set_presence(S, observation)
 	local payload = tern.json.encode(observation)
@@ -404,6 +418,7 @@ local function publish_presence(cx, force: boolean?)
 		end
 	end
 	for pane in presence_sent do if not presence_targets[pane] then presence_sent[pane] = nil end end
+	sample_memory(cx)
 end
 
 
@@ -1063,7 +1078,9 @@ local function widget_click(cx)
 	if not ok then
 		popup = nil
 		open_dev(cx)
+		return
 	end
+	sample_memory(cx)
 end
 
 tern.command({ id = "menu", title = "dev: Workspaces", icon = "folder", run = widget_menu })

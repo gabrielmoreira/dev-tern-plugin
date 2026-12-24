@@ -140,6 +140,30 @@ test("activity groups sort before paging and retain truthful filtered counts", f
 	assert(string.find(filtered, "1 of 6 workspaces", 1, true) and string.find(filtered, "Needs you", 1, true) and not string.find(filtered, "\nWorking\n", 1, true))
 end)
 
+test("an idle agent is shown, but is neither work nor something that needs you", function()
+	local s = state()
+	local function add(name, pane, agent)
+		table.insert(s.workspaces, { name = name, path = "/work/" .. name })
+		table.insert(s.presence.panes, { pane = pane, tab = 10, kind = "agent", cwd = "/work/" .. name, agent = agent })
+	end
+	add("rest", 121, { state = "idle", name = "OMP", memory = "1.2 GB" })
+	add("busy", 122, { state = "working", name = "OMP" })
+	add("busy", 123, { state = "idle", name = "OMP" })
+	table.remove(s.workspaces)
+	assert(table.concat(View.order(s), ",") == "busy,rest,zulu,alpha", "Working, idle, open without an agent, not open")
+	local _, text, actions = inspect(s)
+	local working, idle, open = string.find(text, "\nWorking\n", 1, true), string.find(text, "\nAgent idle\n", 1, true), string.find(text, "\nOpen in Tern\n", 1, true)
+	assert(working and idle and open and working < idle and idle < open, "Idle has its own group between work and plain tabs")
+	assert(not string.find(text, "Needs you", 1, true), "Idle asks for nothing")
+	assert(string.find(text, "OMP\n  Idle\n1.2 GB", 1, true), "The row says how much memory the agent holds")
+	local click = nil
+	for name, node in actions do if string.find(name, "^agent=121|") then click = node end end
+	assert(click and string.find(click.p.title, "Memory 1.2 GB", 1, true), "The tooltip explains the number")
+	s.list_style = "compact"
+	local _, compact = inspect(s)
+	assert(string.find(compact, "Idle", 1, true), "Compact names the state too")
+end)
+
 test("agent ages give whole minutes, then rounded hours and days", function()
 	local now = os.time()
 	local cases = {

@@ -375,6 +375,37 @@ test("a widget click opens the popup with every root's workspaces, a second clic
 	assert(next(mounts) == nil and Shim.kv.sidebar == false, "The second click closes it and opens nothing")
 end)
 
+test("an idle agent reaches the card and the popup without raising the badge, and a second agent can be reached", function()
+	local cx, state = popup_world()
+	table.insert(state.panes, { pane = 201, tab = 20, kind = "agent", cwd = beta.path })
+	cx.agents = { list = function() return {
+		{ pane = 200, state = "working", command = "omp", pid = 10 }, { pane = 201, state = "idle", omp_session_file = "/private/session.jsonl", pid = 20 },
+	} end }
+	local asked = 0
+	local function proc(pid, parent, mb) return { pid = pid, parent = parent, memory = mb * 1024 * 1024 } end
+	cx.procs = { list = function()
+		asked += 1
+		return { next = function(_, done)
+			done({ processes = { proc(10, 1, 50), proc(11, 10, 400), proc(12, 11, 600), proc(20, 1, 104), proc(30, 1, 9000) } }, nil, cx)
+		end }
+	end }
+	menu(cx)
+	assert(Shim.widgets.dev.render(nil).text == "dev", "Idle is not a call for attention")
+	assert(asked == 0, "Memory is not sampled while nothing shows it")
+	click(cx)
+	Shim.settle()
+	local _, actions, text = drawn(updates[#updates])
+	assert(asked == 1, "Opening the popup samples memory once")
+	assert(string.find(text, "Working\n1.0 GB", 1, true) and string.find(text, "OMP\n  Idle\n100 MB", 1, true),
+		"Each agent counts what its own tab started, and nothing else")
+	local second = nil
+	for action in actions do if string.find(action, "^agent=201|") then second = action end end
+	send(cx, "action", second)
+	Shim.settle()
+	assert(state.current == 2 and state.focused == 201, "The second agent of a workspace is a destination too")
+	cx.procs, cx.agents = nil, nil
+end)
+
 test("typing filters, and an answer says how many edits it has heard", function()
 	local cx = popup_world()
 	click(cx)

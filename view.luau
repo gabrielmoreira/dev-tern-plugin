@@ -467,7 +467,7 @@ end
 
 local statuses = {
 	waiting_input = "Waiting for input", done = "Finished", failed = "Failed",
-	working = "Working", alert = "Unread alert",
+	working = "Working", alert = "Unread alert", idle = "Idle",
 }
 
 function View.agent_status(agent)
@@ -475,14 +475,15 @@ function View.agent_status(agent)
 end
 
 function View.agent_label(agent)
-	return agent.name .. " · " .. statuses[agent.state]
+	return agent.name .. " · " .. statuses[agent.state] .. (if agent.memory then " · " .. agent.memory else "")
 end
 
--- Agents first, then tabs without one ("Open in Tern"), then everything else; the activity sort keeps this order.
+-- Agents first, idle ones last among them, then tabs without one ("Open in Tern"), then everything else; the activity
+-- sort keeps this order.
 local function group_of(entry)
 	if not entry then return "other" end
 	if not entry.agent then return "open" end
-	return if entry.attention > 0 then "attention" else "working"
+	return if entry.attention > 0 then "attention" elseif entry.agent.state == "idle" then "idle" else "working"
 end
 
 
@@ -580,7 +581,7 @@ local function by_name(a, b): boolean
 end
 
 -- Workspaces in the chosen order, and the date the two date orders use. Shared with the status-bar popup.
--- Status: agents that need you, agents at work, open in Tern, the rest. Recent: the last use or agent activity.
+-- Status: agents that need you, agents at work, idle agents, open in Tern, the rest. Recent: the last use or agent activity.
 function View.sort_workspaces(workspaces, seen, sort: string?): ({ any }, { [any]: number })
 	local out, date = table.clone(workspaces), {}
 	if sort == "recent" or sort == "created" then
@@ -619,7 +620,7 @@ function View.sort_workspaces(workspaces, seen, sort: string?): ({ any }, { [any
 	return out, date
 end
 
-local GROUPS = { attention = "Needs you", working = "Working", open = "Open in Tern", other = "Not open" }
+local GROUPS = { attention = "Needs you", working = "Working", idle = "Agent idle", open = "Open in Tern", other = "Not open" }
 
 -- The heading of every workspace in `sorted`, or nil when this order has none. Always over the whole inventory, so a filter
 -- or a page never renames a group.
@@ -753,6 +754,7 @@ local function presence_text(s, w): string
 	local entry = Store.presence_for(s, w)
 	if entry then
 		local lines = { "Open in Tern · " .. tab_count(entry.count) }
+		for _, a in entry.agents or {} do table.insert(lines, View.agent_label(a)) end
 		for i, d in entry.destinations do
 			if i > 8 then
 				table.insert(lines, string.format("… and %d more", #entry.destinations - 8))
@@ -809,7 +811,7 @@ local function repos_text(s, w): string
 end
 
 local function agent_tone(a): string
-	return if a.state == "working" then "accent" elseif a.state == "done" then "success" elseif a.state == "failed" then "error" else "warning"
+	return if a.state == "working" then "accent" elseif a.state == "idle" then "muted" elseif a.state == "done" then "success" elseif a.state == "failed" then "error" else "warning"
 end
 
 local function dot(tone: string?)
@@ -827,9 +829,13 @@ local function agent_rows(w, entry)
 			dot(agent_tone(a)),
 			with(ui.text({ ui.span(tostring(a.name or "Agent")), ui.span("  " .. (statuses[a.state] or ""), agent_tone(a)) }), { class = "cut" }),
 		}
-		if a.at then table.insert(row, with(ui.text(ui.span(View.agent_age(a.at), "muted")), { class = "side" })) end
+		local facts = {}
+		if a.at then table.insert(facts, View.agent_age(a.at)) end
+		if a.memory then table.insert(facts, a.memory) end
+		if #facts > 0 then table.insert(row, with(ui.text(ui.span(table.concat(facts, " · "), "muted")), { class = "side" })) end
 		table.insert(kids, with(ui.row(row), {
-			class = "agent", key = "agent:" .. View.id(w) .. ":" .. tostring(a.pane), title = "Go to this agent",
+			class = "agent", key = "agent:" .. View.id(w) .. ":" .. tostring(a.pane), 
+			title = "Go to this agent" .. (if a.memory then "\nMemory " .. a.memory .. ", with everything it started" else ""),
 			actions = { click = act("agent", tostring(a.pane) .. "|" .. View.id(w)) },
 		}))
 	end

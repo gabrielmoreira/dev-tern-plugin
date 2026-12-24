@@ -272,10 +272,12 @@ local function pane_place(pane): string?
 	return if place == "" then nil else place
 end
 
--- Attention before work in progress, newest transition first even within one second.
+-- Attention before work in progress before idle, newest transition first even within one second.
+local AGENT_RANK = { working = 1, idle = 2 }
 function Store.agent_before(a, b)
 	if not a or not b then return a ~= nil end
-	if (a.state == "working") ~= (b.state == "working") then return b.state == "working" end
+	local x, y = AGENT_RANK[a.state] or 0, AGENT_RANK[b.state] or 0
+	if x ~= y then return x < y end
 	if a.at ~= b.at then return (a.at or 0) > (b.at or 0) end
 	return (a.sequence or 0) > (b.sequence or 0)
 end
@@ -330,7 +332,7 @@ function Store.match_presence(workspaces, observation)
 				entry.running = { pane = pane.pane, session = tab.session }
 			end
 			if agent and pane.kind == "agent" then
-				if agent.state ~= "working" then entry.attention += 1 end
+				if not AGENT_RANK[agent.state] then entry.attention += 1 end
 				local copy = table.clone(agent)
 				copy.pane, copy.session = pane.pane, tab.session
 				entry.agents = entry.agents or {}
@@ -1971,7 +1973,9 @@ function Store.dispatch(s, cx, act: string, value: any)
 		local w = Store.workspace(s, value)
 		if w then
 			local entry = Store.presence_for(s, w)
-			env.effect(cx, "presence", { name = w.name, path = w.path, agent_pane = entry and entry.agent and entry.agent.pane })
+			-- An idle agent has nothing to show you, so a workspace with several tabs still asks which one.
+			local agent = entry and entry.agent
+			env.effect(cx, "presence", { name = w.name, path = w.path, agent_pane = if agent and agent.state ~= "idle" then agent.pane else nil })
 		end
 		return
 	elseif act == "agent" and value then

@@ -76,26 +76,77 @@ function WorkspaceSessions.seen(pane)
 	if last and last.finished then last.seen = true end
 end
 
+-- [pane] = what the agent there and everything it started hold in memory, as text; set by `measure`.
+local memory: { [number]: string } = {}
+
+-- Coarse on purpose: a figure that changes with every sample would redraw the panel each time.
+local function memory_text(bytes: number): string
+	local mb = bytes / (1024 * 1024)
+	return if mb < 1000 then string.format("%d MB", math.max(math.floor(mb / 10 + 0.5), 1) * 10) else string.format("%.1f GB", mb / 1024)
+end
+
+-- Samples the memory of every local agent, then `done(changed)`. Counts the process tree of its tab: the agent runs
+-- under the shell, with its own workers and servers below it. A remote agent has no pid here and gets no figure.
+function WorkspaceSessions.measure(cx, done: (changed: boolean, cx: any) -> ())
+	cx.procs:list({ limit = 5000, sort = "memory" }):next(function(list, failure, c)
+		local here = c or cx
+		local ok, agents = pcall(function() return here.agents:list() end)
+		if failure or not list or not ok then
+			done(false, here)
+			return
+		end
+		local by_pid, children = {}, {}
+		for _, p in list.processes do
+			by_pid[p.pid] = p
+			if p.parent then
+				children[p.parent] = children[p.parent] or {}
+				table.insert(children[p.parent], p)
+			end
+		end
+		local now, changed = {}, false
+		for _, agent in agents do
+			local top = agent.pid and by_pid[agent.pid]
+			if top then
+				local bytes, queue, seen = 0, { top }, { [top.pid] = true }
+				while #queue > 0 do
+					local p = table.remove(queue)
+					bytes += p.memory
+					for _, child in children[p.pid] or {} do
+						-- Windows reuses pids: a "child" older than its parent belongs to a process that is gone.
+						if not seen[child.pid] and (child.started or 0) >= (p.started or 0) then
+							seen[child.pid] = true
+							table.insert(queue, child)
+						end
+					end
+				end
+				now[agent.pane] = memory_text(bytes)
+			end
+			if now[agent.pane] ~= memory[agent.pane] then changed = true end
+		end
+		memory = now
+		done(changed, here)
+	end)
+end
+
 local function agent_status(pane, agent)
 	local last = transitions[pane.pane]
 	local state = agent.state
 	if state == "idle" then
+		-- Once you have seen how it ended it is idle again, dated by that end.
 		if last and last.finished then
-			if last.seen then return nil end
-			state = last.state
+			if not last.seen then state = last.state end
 		elseif pane.alert then
 			state = "alert"
-		else
-			return nil
 		end
 	elseif state ~= "working" and state ~= "waiting_input" then
 		return nil
 	end
-	if last and state ~= last.state then last = nil end
+	if last and state ~= last.state and not (state == "idle" and last.finished) then last = nil end
 	-- Do not copy prompts, replies, command arguments or model metadata into the host block.
 	local command = if type(agent.command) == "string" then string.lower(agent.command) else ""
-	local name = if string.find(command, "%f[%w]omp%f[%W]") then "OMP" else "Agent"
-	return { state = state, name = name, at = last and last.at, sequence = last and last.sequence }
+	-- An omp typed into a shell has no command here, only its session file.
+	local name = if agent.omp_session_file or string.find(command, "%f[%w]omp%f[%W]") then "OMP" else "Agent"
+	return { state = state, name = name, at = last and last.at, sequence = last and last.sequence, memory = memory[pane.pane] }
 end
 
 -- Root-independent snapshot of this window's current host; failures are unavailable, never empty-but-complete.
@@ -311,8 +362,11 @@ function WorkspaceSessions.show_open(cx, workspace, opts)
 		local observation = WorkspaceSessions.observe(cx)
 		local entry = presence(observation, workspace, opts)
 		if workspace.agent_pane then
-			local target = entry and entry.agent
-			if target and target.pane == tonumber(workspace.agent_pane) then
+			local target
+			for _, agent in entry and entry.agents or {} do
+				if agent.pane == tonumber(workspace.agent_pane) then target = agent end
+			end
+			if target then
 				focus_destination(cx, target)
 			else
 				cx:toast("info", "Agent changed", "Choose " .. tostring(workspace.name) .. " again.")

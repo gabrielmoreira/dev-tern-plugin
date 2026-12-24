@@ -13,7 +13,7 @@ workspaces without leaving your terminal.
 - **Sidebar, panel or floating.** The navigator is a native block that follows your tabs, stays in one
   tab, or floats over it (`dev: Settings`). Close it with its X and it stays closed.
 - **Status bar widget.** Click for the workspaces popup: workspaces grouped by attention, their agents
-  with status and age, a filter and sort orders. Hover for a short list of your workspaces, with the
+  (idle ones too) with status, age and memory, a filter and sort orders. Hover for a short list of your workspaces, with the
   ones open in this window first. In `dev: Settings` the click can open dev instead.
 - **Workspace switcher.** `dev: Workspaces` lists workspaces from all registered roots and focuses
   the tab where one is already open instead of opening a duplicate.
