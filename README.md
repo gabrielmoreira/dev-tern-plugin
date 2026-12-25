@@ -1,90 +1,122 @@
-# dev for Tern
-
-A native [Tern](https://tern.so) plugin for the [`dev`](https://github.com/gabrielmoreira/dev-cli) CLI.
-Browse workspaces, mirrors, files, pull requests and work items from a sidebar, and jump between
-workspaces without leaving your terminal.
+<h1 align="center">dev for Tern</h1>
 
 <p align="center">
-  <img src="docs/screenshot.png" alt="The dev sidebar: workspaces grouped by what needs you, with their agents and status" width="395">
+  <b>See which agent needs you, and go straight to it.</b><br>
+  Your workspaces, coding agents and pull requests, beside your terminal in <a href="https://stencil.so/tern">Tern</a>.
 </p>
 
-## Features
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#what-you-get">What you get</a> ·
+  <a href="#commands">Commands</a> ·
+  <a href="https://github.com/gabrielmoreira/dev-cli">dev CLI</a>
+</p>
 
-- **Sidebar, panel or floating.** The navigator is a native block that follows your tabs, stays in one
-  tab, or floats over it (`dev: Settings`). Close it with its X and it stays closed.
-- **Status bar widget.** Click for the workspaces popup: workspaces grouped by attention, their agents
-  (idle ones too) with status, age and memory, a filter and sort orders. Hover for a short list of your workspaces, with the
-  ones open in this window first. In `dev: Settings` the click can open dev instead.
-- **Workspace switcher.** `dev: Workspaces` lists workspaces from all registered roots and focuses
-  the tab where one is already open instead of opening a duplicate.
-- **Pull requests.** What waits for you comes first, then your own and the ones opened on your repos. Follow
-  projects to keep an eye on them, or browse every open pull request by project or over time. Needs `dev`
-  6.2.0 or later to tell your reviews from your own.
-- **Guided actions.** Create workspaces, search mirrors, check remotes and review pull requests
-  through forms, all backed by `dev`.
+<p align="center">
+  <img src="docs/hero.png" width="1000" alt="Tern with a code diff in the terminal and the dev sidebar beside it. One agent is waiting for input, one has finished, two are working and one is idle.">
+</p>
 
-## Requirements
+You have three tasks open, an agent in each, and one of them stopped ten minutes ago to ask you something.
+Which tab was it?
 
-- Tern 1.0.2 or later
-- The [`dev` CLI](https://github.com/gabrielmoreira/dev-cli) installed. Run `dev doctor` to check its prerequisites.
+This plugin answers that. It puts the workspaces you keep with the [`dev` CLI](https://github.com/gabrielmoreira/dev-cli)
+in a Tern sidebar and shows the ones that need you first.
 
-## Install
+## Quick start
+
+You need Tern 1.0.2 or later and the [`dev` CLI](https://github.com/gabrielmoreira/dev-cli#readme) with a root set up (`dev init`).
 
 ```sh
 tern plugin install github.com/gabrielmoreira/dev-tern-plugin
 ```
 
-Update with `--force`:
+Press `Ctrl+Alt+Shift+D` to open the sidebar. For the popup below, add the **dev** widget to your status bar in
+Tern's widget editor.
+
+## What you get
+
+### Your agents, one click away
+
+The status bar counts the agents that are waiting for you, finished or failed. Click it, pick one, and you land in its
+tab. If the workspace is already open, you go to that tab instead of getting a second one.
+
+<p align="center">
+  <img src="docs/jump.gif" width="800" alt="Clicking dev in the status bar opens a list of workspaces. Clicking the one whose agent has finished goes to its tab, where the tests have passed.">
+</p>
+
+Each agent also shows how long it has been in that state and how much memory it holds.
+
+### Pull requests in the order you need them
+
+Reviews waiting for you come first, then your own. **Check out** turns a pull request into a workspace.
+Follow the projects you care about, or look at everything on one timeline.
+
+<p align="center">
+  <img src="docs/pull-requests.png" width="900" alt="Two views of the pull requests screen: reviews waiting for you, and every open pull request with the newest first.">
+</p>
+
+Works with GitHub and Azure DevOps, through the accounts `dev` already uses. `dev` 6.2.0 or later is needed to tell
+your reviews from your own pull requests.
+
+### The rest of your work, same place
+
+- **Workspaces:** start one from the repositories you pick or from a saved set of them, and see which have changes.
+- **Work items:** read your Azure DevOps items without opening the browser.
+- **Mirrors:** search and update the reference copies of your repositories.
+- **Your layout:** a sidebar that follows your tabs, a panel in one tab, or a floating window.
+
+## Commands
+
+Open Tern's command palette and type `dev:`.
+
+| Command | What it does |
+| --- | --- |
+| `dev: Open` | Open dev, or close the sidebar if it is open (`Ctrl+Alt+Shift+D`) |
+| `dev: Workspaces` | Pick a workspace from any root and go to it |
+| `dev: New workspace` | Create a workspace |
+| `dev: Search mirrors` | Search your repository mirrors |
+| `dev: Settings` | Sidebar, panel or floating, which side, and what a status bar click does |
+
+The palette lists the others.
+
+## Good to know
+
+<details>
+<summary><b>Updating</b></summary>
 
 ```sh
 tern plugin install github.com/gabrielmoreira/dev-tern-plugin --force
 ```
 
-If you installed the separate `devcli-popover` package of an earlier version, remove it: the popup is part of
-this package now.
+Earlier versions had a second package for the popup. If you installed it, remove it:
 
 ```sh
 tern plugin remove devcli-popover
 ```
 
-Then add the **dev** widget from Tern's widget editor.
+</details>
 
-## Usage
+<details>
+<summary><b>The plugin cannot find <code>dev</code></b></summary>
 
-| Command | What it does |
-| --- | --- |
-| `dev: Open` (`Ctrl+Alt+Shift+D`) | Open dev as a sidebar (toggles), panel or floating block |
-| `dev: Toggle sidebar` | Show or hide the sidebar |
-| `dev: Workspaces` | Pick any registered workspace |
-| `dev: Go to workspace` | Jump to a workspace |
-| `dev: New workspace` | Create a workspace |
-| `dev: Search mirrors` | Search repository mirrors |
-| `dev: Check workspace remotes` | Check remotes for a workspace |
-| `dev: Reload workspaces` | Refresh the list |
-| `dev: Settings` | Widget click, sidebar, panel or floating, sidebar side and more |
-| `dev: Execution environment` | Choose how `dev` and Git find their tools |
+It looks in this order: `DEV_TERN_BIN` if set, then `PATH`, then the configured [mise](https://mise.jdx.dev) shim and
+the newest mise install.
 
-## How `dev` is found
+If Tern starts with a different `PATH` than your shell, run `dev: Execution environment` to use the tools of an
+initialized shell. `dev doctor` checks the rest.
 
-The plugin looks for the `dev` executable in this order:
+</details>
 
-1. `DEV_TERN_BIN`, if set
-2. `PATH`
-3. The configured [mise](https://mise.jdx.dev) shim, then the newest mise install
+<details>
+<summary><b>Running the tests</b></summary>
 
-If Tern starts with a different `PATH` than your shell, use `dev: Execution environment` to run
-tools from an initialized shell.
-
-## Development
-
-Tests run with [Lune](https://github.com/lune-org/lune) against a real `dev` binary:
+Tests run with [Lune](https://github.com/lune-org/lune) against a real `dev` binary. Each file in `test/` is a
+standalone scenario.
 
 ```sh
 DEV_TERN_BIN=/path/to/dev lune run test/widget.luau
 ```
 
-Each file in `test/` is a standalone scenario.
+</details>
 
-## License
-
-No license has been chosen yet.
+The images show a demo setup with made-up projects, names and agents. No license has been chosen yet.
